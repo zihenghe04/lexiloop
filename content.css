@@ -29,14 +29,34 @@
 .lexiloop-bubble:hover { background: #105448; box-shadow: 0 1px 2px rgba(16, 55, 48, .12), 0 10px 26px rgba(16, 55, 48, .26); transform: translateY(-1px) scale(1.03); }
 .lexiloop-bubble:active { transform: translateY(1px) scale(.96); }
 .lexiloop-bubble.is-visible { opacity: 1; pointer-events: auto; transform: translateY(0) scale(1); }
+.lexiloop-bubble,
+.lexiloop-bubble * {
+  font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-size: 15px !important;
+  font-weight: 650 !important;
+  color: #fff !important;
+  text-transform: none !important;
+}
+.lexiloop-bubble::before,
+.lexiloop-bubble::after {
+  content: none !important;
+  display: none !important;
+}
+/* 选区在同文档的 iframe 里时，气泡要盖住这层 iframe，不能被 html/body 的 overflow 裁掉。 */
+.lexiloop-bubble.is-overlay,
+.lexiloop-card.is-overlay { position: fixed !important; z-index: 2147483647 !important; }
 
-.lexiloop-card {
-  position: absolute;
+.lexiloop-root.lexiloop-card {
+  position: fixed;
+  inset: auto;
   z-index: 2147483647;
+  display: none;
   width: min(360px, calc(100vw - 24px));
   max-height: min(520px, calc(100vh - 24px));
-  min-height: 150px;
-  overflow: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
   border: 1px solid #e8e8e6;
   border-radius: 12px;
   background: #fff;
@@ -49,30 +69,42 @@
   transform-origin: top left;
   transition: opacity 170ms ease, transform 250ms cubic-bezier(.22, 1, .36, 1);
 }
-
+.lexiloop-root.lexiloop-card:popover-open,
+.lexiloop-root.lexiloop-card.is-open { display: flex; flex-direction: column; }
 .lexiloop-card.is-visible { opacity: 1; transform: none; }
+.lexiloop-card.is-dragging { transition: none; cursor: grabbing; }
+.lexiloop-card.is-pinned { box-shadow: 0 0 0 1px rgba(23, 107, 93, .28), 0 16px 44px rgba(0, 0, 0, .16); }
 .lexiloop-card p { margin: 0; }
-.lexiloop-card-head { position: sticky; top: 0; z-index: 1; display: flex; height: 46px; align-items: center; justify-content: space-between; padding: 0 12px 0 15px; border-bottom: 1px solid #efefed; background: rgba(255, 255, 255, .96); }
+.lexiloop-card-head { position: relative; z-index: 1; display: flex; height: 46px; flex: none; align-items: center; justify-content: space-between; padding: 0 8px 0 15px; border-bottom: 1px solid #efefed; background: rgba(255, 255, 255, .98); cursor: grab; user-select: none; touch-action: none; }
+.lexiloop-card.is-dragging .lexiloop-card-head { cursor: grabbing; }
 .lexiloop-card-head strong { display: inline-flex; align-items: center; gap: 7px; color: #262626; font-size: 12px; font-weight: 600; }
 .lexiloop-card-head strong::before { width: 6px; height: 6px; border-radius: 50%; background: #216652; content: ""; }
-.lexiloop-card-head button { display: grid; width: 28px; height: 28px; place-items: center; border: 0; border-radius: 8px; background: transparent; color: #8a8a86; cursor: pointer; font-size: 21px; line-height: 1; transition: background 140ms ease, color 140ms ease, transform 140ms ease; }
+.lexiloop-card-tools { display: flex; align-items: center; gap: 2px; }
+.lexiloop-card-head button { display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 8px; background: transparent; color: #8a8a86; cursor: pointer; font-size: 20px; line-height: 1; transition: background 140ms ease, color 140ms ease, transform 140ms ease; }
 .lexiloop-card-head button:hover { background: rgba(38, 38, 38, .07); color: #262626; }
 .lexiloop-card-head button:active { transform: scale(.92); }
+.lexiloop-card-head [data-pin] svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.lexiloop-card-head [data-pin][aria-pressed="true"] { background: rgba(23, 107, 93, .12); color: #176b5d; }
+.lexiloop-card-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .lexiloop-card-body { padding: 16px 16px 14px; }
-.lexiloop-card > .lexiloop-original { padding: 14px 16px 7px; color: #5f5f5c; font-size: 12px; font-weight: 400; }
+.lexiloop-card-scroll > .lexiloop-original { padding: 14px 16px 7px; color: #5f5f5c; font-size: 12px; font-weight: 400; }
 .lexiloop-term-row { margin-bottom: 14px; }
 .lexiloop-title-line { display: flex; align-items: flex-start; gap: 8px; }
 .lexiloop-original { color: #262626; font-size: 21px; font-weight: 650; line-height: 1.25; overflow-wrap: anywhere; }
 .lexiloop-phonetic { margin-top: 4px !important; color: #8a8a86; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .lexiloop-translation { color: #105448; font-size: 17px; font-weight: 600; line-height: 1.45; }
-.lexiloop-meanings { display: grid; gap: 10px; }
+.lexiloop-meanings { display: grid; gap: 12px; }
 .lexiloop-meaning-row { display: grid; grid-template-columns: 39px minmax(0, 1fr); gap: 8px; align-items: start; }
-.lexiloop-meaning-row > span { margin-top: 1px; color: #216652; font-size: 10px; font-style: italic; font-weight: 600; }
-.lexiloop-meaning-row > p { color: #3d3d3a; font-size: 12px; line-height: 1.55; }
+.lexiloop-meaning-row + .lexiloop-meaning-row { padding-top: 10px; border-top: 1px solid #efefed; }
+.lexiloop-meaning-row > span { justify-self: start; padding: 2px 5px; border-radius: 4px; background: #eef5f1; color: #216652; font-size: 10px; font-weight: 650; }
+.lexiloop-meaning-row > :is(p, ol) { margin: 0; color: #3d3d3a; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.lexiloop-meaning-row > ol { padding: 0 0 0 1.7em; list-style: decimal outside; }
+.lexiloop-meaning-row li + li { margin-top: 4px; }
+.lexiloop-meaning-row li::marker { color: #60786c; font-size: 10px; font-variant-numeric: tabular-nums; }
 .lexiloop-recorded { display: flex; align-items: center; margin-top: 14px !important; padding-top: 11px; border-top: 1px solid #efefed; color: #8a8a86; font-size: 10.5px; }
 .lexiloop-recorded::before { width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: #216652; content: ""; }
 .lexiloop-error { padding: 0 16px 18px; color: #c0392b; font-size: 12px; }
-.lexiloop-actions { position: sticky; bottom: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid #efefed; background: rgba(250, 250, 249, .98); }
+.lexiloop-actions { position: static; display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid #efefed; background: rgba(250, 250, 249, .98); }
 .lexiloop-actions > span { color: #8a8a86; font-size: 10px; }
 .lexiloop-actions button { min-height: 34px; padding: 0 11px; border: 1px solid #176b5d; border-radius: 8px; background: #176b5d; box-shadow: 0 1px 2px rgba(16, 55, 48, .1); color: #fff; cursor: pointer; font: 550 12px/1 system-ui, sans-serif; transition: background 140ms ease, box-shadow 140ms ease, transform 140ms ease; }
 .lexiloop-actions button:hover { background: #105448; }

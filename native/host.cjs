@@ -5,24 +5,23 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 const readline = require('node:readline');
+const { EventEmitter } = require('node:events');
 const xai = require('./xai-oauth.cjs');
+const { readSubscriptionAnswer } = require('./answer-stream.cjs');
+const { resolveCodexBinary } = require('./codex-bin.cjs');
+const { generateCodexImage, sendImages } = require('./codex-image.cjs');
 const home = path.join(os.homedir(), 'Library', 'Application Support', 'LexiLoop', 'codex');
 fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-const codex = process.env.LEXILOOP_CODEX || '/opt/homebrew/bin/codex';
-const childEnv = { ...process.env, CODEX_HOME: home };
-// GUI-launched Chrome does not inherit the user's shell PATH. Codex's npm
-// launcher uses /usr/bin/env node, so include this host's working Node runtime.
-childEnv.PATH = [...new Set([path.dirname(process.execPath), path.dirname(codex),
-  '/opt/homebrew/bin', '/usr/local/bin', ...String(process.env.PATH || '/usr/bin:/bin').split(path.delimiter)
-])].join(path.delimiter);
-delete childEnv.OPENAI_API_KEY;
-delete childEnv.OPENAI_BASE_URL;
-const child = spawn(codex, ['app-server', '-c', 'cli_auth_credentials_store="file"'], {
-  env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], cwd: home
-});
-let seq = 0, ready, buffer = Buffer.alloc(0), pendingLogin = null, stoppedError = null;
+let child = null;
+let seq = 0, ready = null, buffer = Buffer.alloc(0), pendingLogin = null, stoppedError = null;
 const pending = new Map();
 const requests = new Map();
+const codexEvents = new EventEmitter();
+codexEvents.setMaxListeners(0);
+function subscribe(listener) {
+  codexEvents.on('notification', listener);
+  return () => codexEvents.off('notification', listener);
+}
 function rpc(method, params = {}) {
   return new Promise((resolve, reject) => {
     if (stoppedError) { reject(stoppedError); return; }
@@ -36,25 +35,59 @@ function stop(error) {
   stoppedError = error;
   for (const item of pending.values()) { clearTimeout(item.timer); item.reject(error); }
   pending.clear();
+  codexEvents.emit('notification', { method: 'lexiloop/codexStopped' });
 }
-child.on('error', () => stop(new Error('无法启动 Codex CLI，请重新安装辅助程序')));
-child.on('exit', (code, signal) => stop(new Error(`Codex 授权服务已退出（${signal || code}），请重新加载扩展后重试`)));
-child.stdin.on('error', () => stop(new Error('Codex 授权连接已断开，请重新加载扩展后重试')));
-child.stderr.on('data', () => {}); // Never forward credentials or CLI logs to Chrome.
-readline.createInterface({ input: child.stdout }).on('line', (line) => {
-  let msg; try { msg = JSON.parse(line); } catch { return; }
-  const item = pending.get(msg.id);
-  if (item) {
-    pending.delete(msg.id); clearTimeout(item.timer);
-    if (msg.error) item.reject(new Error('Codex 授权请求失败：' + String(msg.error.message || '').slice(0, 200)));
-    else item.resolve(msg.result);
+function startCodex() {
+  if (ready) return ready;
+  const codex = resolveCodexBinary();
+  if (!codex) {
+    stoppedError = new Error('找不到 Codex CLI。ChatGPT 订阅登录需要本机的 codex 命令；已查找 Homebrew、/usr/local/bin 和 ~/.local/bin，都没有可用文件。可设置 LEXILOOP_CODEX 指向可执行文件。Grok 订阅不依赖 Codex。');
+    ready = Promise.reject(stoppedError);
+    ready.catch(() => {});
+    return ready;
   }
-  if (msg.method === 'account/login/completed') pendingLogin = null;
-});
-ready = rpc('initialize', { clientInfo: { name: 'lexiloop', version: '0.15.0' } }).then(() => {
-  child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
-});
-ready.catch(() => {});
+  const childEnv = { ...process.env, CODEX_HOME: home };
+  // GUI-launched Chrome does not inherit the user's shell PATH. Codex's npm
+  // launcher uses /usr/bin/env node, so include this host's working Node runtime.
+  childEnv.PATH = [...new Set([
+    path.dirname(process.execPath), path.dirname(codex),
+    '/opt/homebrew/bin', '/usr/local/bin', path.join(os.homedir(), '.local/bin'),
+    ...String(process.env.PATH || '/usr/bin:/bin').split(path.delimiter)
+  ])].join(path.delimiter);
+  delete childEnv.OPENAI_API_KEY;
+  delete childEnv.OPENAI_BASE_URL;
+  child = spawn(codex, ['app-server', '-c', 'cli_auth_credentials_store="file"'], {
+    env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], cwd: home
+  });
+  child.on('error', () => stop(new Error('无法启动 Codex CLI。请确认 codex 可执行，且启动它的 Node 在 PATH 中')));
+  child.on('exit', (code, signal) => stop(new Error(`Codex 授权服务已退出（${signal || code}），请重新加载扩展后重试`)));
+  child.stdin.on('error', () => stop(new Error('Codex 授权连接已断开，请重新加载扩展后重试')));
+  child.stderr.on('data', () => {}); // Never forward credentials or CLI logs to Chrome.
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    let msg; try { msg = JSON.parse(line); } catch { return; }
+    if (typeof msg?.method === 'string') {
+      if (msg.id != null) {
+        // The bridge never approves tool requests, including in image-generation turns.
+        child.stdin.write(JSON.stringify({ id: msg.id, error: { code: -32601, message: 'LexiLoop does not grant tool approvals' } }) + '\n');
+      } else {
+        if (msg.method === 'account/login/completed') pendingLogin = null;
+        codexEvents.emit('notification', msg);
+      }
+      return;
+    }
+    const item = pending.get(msg.id);
+    if (item) {
+      pending.delete(msg.id); clearTimeout(item.timer);
+      if (msg.error) item.reject(new Error('Codex 授权请求失败：' + String(msg.error.message || '').slice(0, 200)));
+      else item.resolve(msg.result);
+    }
+  });
+  ready = rpc('initialize', { clientInfo: { name: 'lexiloop', version: '0.27.3' } }).then(() => {
+    child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
+  });
+  ready.catch(() => {});
+  return ready;
+}
 function send(value) {
   const data = Buffer.from(JSON.stringify(value)), header = Buffer.alloc(4);
   header.writeUInt32LE(data.length); process.stdout.write(Buffer.concat([header, data]));
@@ -67,33 +100,13 @@ async function ask(input, emit, signal) {
   if (!tokens?.access_token) throw new Error('登录凭据不可用，请重新登录');
   const model = String(input.model || '').trim();
   if (!model) throw new Error('请填写支持 ChatGPT/Codex 的 PDF AI 模型');
-  const timeoutMs = Number(input.timeoutMs);
-  const requestSignal = Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 2_147_483_647))]) : signal;
-  const response = await fetch('https://chatgpt.com/backend-api/codex/responses', {
-    method: 'POST', signal: requestSignal,
+  const result = await readSubscriptionAnswer(fetch, 'https://chatgpt.com/backend-api/codex/responses', {
+    method: 'POST',
     headers: { Authorization: 'Bearer ' + tokens.access_token, 'Content-Type': 'application/json', Accept: 'text/event-stream',
       ...(tokens.account_id ? { 'ChatGPT-Account-Id': tokens.account_id } : {}) },
     body: JSON.stringify({ ...xai.buildResponsesBody({ ...input, model, provider: 'chatgpt' }), store: false })
-  });
-  if (!response.ok) throw new Error('ChatGPT/Codex 请求失败（HTTP ' + response.status + '），请检查登录、模型权限或额度');
-  let answer = '', rest = '';
-  const decoder = new TextDecoder();
-  function consume(line) {
-    if (!line.startsWith('data:')) return;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
-    let event; try { event = JSON.parse(payload); } catch { return; }
-    if (event.type === 'response.failed' || event.type === 'error') throw new Error('ChatGPT/Codex 未完成回答，请检查模型权限和额度');
-    if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') { answer += event.delta; emit(event.delta); }
-  }
-  for await (const part of response.body) {
-    rest += decoder.decode(part, { stream: true });
-    const lines = rest.split(/\r?\n/); rest = lines.pop(); lines.forEach(consume);
-  }
-  rest += decoder.decode(); if (rest) consume(rest);
-  if (!answer.trim()) throw new Error('ChatGPT/Codex 没有返回最终答案');
-  return { answer, model, service: 'ChatGPT OAuth · ' + model, streamed: true };
+  }, { input, signal, emit, label: 'ChatGPT/Codex' });
+  return { ...result, model, service: 'ChatGPT OAuth · ' + model, streamed: true };
 }
 const xaiDir = path.join(os.homedir(), 'Library', 'Application Support', 'LexiLoop', 'xai');
 const xaiAuthFile = path.join(xaiDir, 'auth.json');
@@ -149,40 +162,16 @@ async function grokAccessToken() {
   writeGrokAuth(next);
   return next.accessToken;
 }
-async function consumeSse(response, emit, label) {
-  if (!response.ok) throw new Error(label + ' 请求失败（HTTP ' + response.status + '），请检查登录、模型权限或额度');
-  let answer = '', rest = '';
-  const decoder = new TextDecoder();
-  function consume(line) {
-    if (!line.startsWith('data:')) return;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
-    let event; try { event = JSON.parse(payload); } catch { return; }
-    if (event.type === 'response.failed' || event.type === 'error') throw new Error(label + ' 未完成回答，请检查模型权限和额度');
-    if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') { answer += event.delta; emit(event.delta); }
-  }
-  for await (const part of response.body) {
-    rest += decoder.decode(part, { stream: true });
-    const lines = rest.split(/\r?\n/); rest = lines.pop(); lines.forEach(consume);
-  }
-  rest += decoder.decode(); if (rest) consume(rest);
-  if (!answer.trim()) throw new Error(label + ' 没有返回最终答案');
-  return answer;
-}
 async function askGrok(input, emit, signal) {
   const model = String(input.model || '').trim();
   if (!model) throw new Error('请填写 Grok PDF AI 模型');
   const token = await grokAccessToken();
-  const timeoutMs = Number(input.timeoutMs);
-  const requestSignal = Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 2_147_483_647))]) : signal;
-  const response = await fetch(xai.assertApiUrl(xai.API_BASE + '/responses'), {
-    method: 'POST', signal: requestSignal, redirect: 'error',
+  const result = await readSubscriptionAnswer(fetch, xai.assertApiUrl(xai.API_BASE + '/responses'), {
+    method: 'POST', redirect: 'error',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify(xai.buildResponsesBody({ ...input, model }))
-  });
-  const answer = await consumeSse(response, emit, 'Grok');
-  return { answer, model, service: 'Grok OAuth · ' + model, streamed: true };
+  }, { input, signal, emit, label: 'Grok' });
+  return { ...result, model, service: 'Grok OAuth · ' + model, streamed: true };
 }
 async function grokLogin() {
   const endpoints = await grokEndpoints();
@@ -264,16 +253,28 @@ async function handle(msg) {
       return;
     }
     const grok = String(msg.action || '').startsWith('grok-') || (msg.action === 'ask' && msg.input?.provider === 'grok');
+    const emit = (text) => send({ id: msg.id, type: text === undefined ? 'activity' : 'chunk', text });
     if (grok) {
       const controller = new AbortController();
       if (msg.action === 'ask') requests.set(msg.id, controller);
       try {
-        const result = await handleGrok(msg, text => send({ id: msg.id, type: 'chunk', text }), controller.signal);
+        const result = await handleGrok(msg, emit, controller.signal);
         send({ id: msg.id, type: 'done', ok: true, ...result });
       } finally { requests.delete(msg.id); }
       return;
     }
-    await ready;
+    if (msg.action === 'generate-image') {
+      const controller = new AbortController();
+      requests.set(msg.id, controller);
+      try {
+        await startCodex();
+        const result = await generateCodexImage(msg.input || {}, { rpc, subscribe, home, signal: controller.signal, activity: () => emit() });
+        const reply = sendImages(result, chunk => send({ ...chunk, id: msg.id }));
+        send({ ...reply, id: msg.id, type: 'done', ok: true });
+      } finally { requests.delete(msg.id); }
+      return;
+    }
+    await startCodex();
     let result;
     if (msg.action === 'status') {
       const data = await rpc('account/read', { refreshToken: false });
@@ -289,23 +290,32 @@ async function handle(msg) {
       }
     } else if (msg.action === 'login') {
       if (pendingLogin) await rpc('account/login/cancel', { loginId: pendingLogin });
-      result = await rpc('account/login/start', { type: 'chatgpt' }); pendingLogin = result.loginId;
-      const url = new URL(result.authUrl);
-      if (url.origin !== 'https://auth.openai.com') throw new Error('授权地址异常');
-      result = { authUrl: url.href };
+      const started = await rpc('account/login/start', { type: 'chatgpt' });
+      pendingLogin = started.loginId;
+      const url = new URL(started.authUrl);
+      if (url.protocol !== 'https:' || !['auth.openai.com', 'chatgpt.com'].includes(url.hostname) || url.username || url.password || (url.port && url.port !== '443')) {
+        throw new Error('授权地址异常');
+      }
+      result = {
+        authUrl: url.href,
+        userCode: started.userCode || '',
+        verificationUri: started.verificationUri || started.verificationUrl || ''
+      };
     } else if (msg.action === 'logout') {
       if (pendingLogin) await rpc('account/login/cancel', { loginId: pendingLogin });
       pendingLogin = null; await rpc('account/logout'); result = { account: null };
     } else if (msg.action === 'ask') {
       const controller = new AbortController(); requests.set(msg.id, controller);
-      try { result = await ask(msg.input || {}, text => send({ id: msg.id, type: 'chunk', text }), controller.signal); }
+      try { result = await ask(msg.input || {}, emit, controller.signal); }
       finally { requests.delete(msg.id); }
     }
     else throw new Error('未知请求');
     send({ id: msg.id, type: 'done', ok: true, ...result });
   } catch (error) {
     const grok = String(msg.action || '').startsWith('grok-') || msg.input?.provider === 'grok';
-    send({ id: msg.id, type: 'done', ok: false, error: error.name === 'TimeoutError' ? (grok ? 'Grok 请求超时' : 'ChatGPT 请求超时') : String(error.message || '请求失败').slice(0, 300) });
+    const timeout = error.name === 'TimeoutError';
+    const message = timeout && !error.category ? (grok ? 'Grok 请求超时' : 'ChatGPT 请求超时') : error.message;
+    send({ id: msg.id, type: 'done', ok: false, category: error.category || (timeout ? 'timeout' : ''), error: String(message || '请求失败').slice(0, 300) });
   }
 }
 process.stdin.on('data', data => {
@@ -318,4 +328,4 @@ process.stdin.on('data', data => {
     try { void handle(JSON.parse(body)); } catch { process.exit(1); }
   }
 });
-process.stdin.on('end', () => { child.kill(); process.exit(0); });
+process.stdin.on('end', () => { child?.kill(); process.exit(0); });

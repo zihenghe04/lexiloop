@@ -27,86 +27,117 @@
         text: String(page?.text || "").trim()
       }))
       .filter((page) => page.text);
-    const mode = classifyQuestion(question, options.mode);
-    const defaultPages = mode === "current" || mode === "screenshot" ? 1 : mode === "broad" ? 6 : 4;
-    const defaultChars = mode === "current" || mode === "screenshot" ? 8000 : mode === "broad" ? 20_000 : 14_000;
+    const mode = classifyQuestion(question, options.mode, currentPage);
+    const defaultPages = mode === "current" ? 1 : mode === "broad" ? 6 : mode === "contextual" ? 5 : 4;
+    const defaultChars = mode === "current" ? 8000 : mode === "broad" ? 20_000 : 14_000;
     const maxPages = clampNumber(options.maxPages, 1, 8, defaultPages);
     const maxChars = clampNumber(options.maxChars, 2000, 24_000, defaultChars);
-    const tokens = queryTokens(question);
-    if (!normalizedPages.length) return { context: "", pageNumbers: [], mode, fragmentCount: 0 };
+    const tokens = [...new Set([...queryTokens(question), ...(mode === "contextual" ? queryTokens(options.priorQuestion) : [])])];
+    if (!normalizedPages.length) return { context: "", pageNumbers: [], citations: [], mode, fragmentCount: 0 };
 
-    if (mode === "current" || mode === "screenshot") {
-      const page = normalizedPages.find((item) => item.pageNumber === Number(currentPage)) || normalizedPages[0];
-      const context = appendWithinBudget("Relevant current-page excerpt:\n", `\n[p. ${page.pageNumber}]\n${page.text}\n`, maxChars);
-      return { context, pageNumbers: [page.pageNumber], mode, fragmentCount: 1 };
+    if (mode === "current") {
+      const page = normalizedPages.find((item) => item.pageNumber === Number(currentPage));
+      if (!page) return { context: "", pageNumbers: [], citations: [], mode, fragmentCount: 0 };
+      const citations = [];
+      const context = appendExcerpt("Relevant current-page excerpt:\n", page, maxChars, citations);
+      return { context, pageNumbers: [page.pageNumber], citations, mode, fragmentCount: citations.length };
     }
 
     if (mode === "broad") {
       const selected = selectBroadPages(normalizedPages, currentPage, maxPages);
-      const map = samplePages(normalizedPages, Math.min(18, normalizedPages.length))
+      const mapped = samplePages(normalizedPages, Math.min(18, normalizedPages.length));
+      const map = mapped
         .map((page) => `[p. ${page.pageNumber}] ${compactSnippet(page.text, 140)}`)
         .join("\n");
-      let context = map ? `Document map:\n${map}\n\nRepresentative excerpts:\n` : "Representative excerpts:\n";
+      const mapHeader = map ? `Document map:\n${map}\n\nRepresentative excerpts:\n` : "";
+      let context = mapHeader && mapHeader.length < maxChars ? mapHeader : "Representative excerpts:\n";
+      const citations = [];
       for (const page of selected) {
-        context = appendWithinBudget(context, `\n[p. ${page.pageNumber}]\n${page.text.slice(0, 2600)}\n`, maxChars);
+        context = appendExcerpt(context, { ...page, text: page.text.slice(0, 2600) }, maxChars, citations);
+      }
+      const fragmentCount = citations.length;
+      const pageNumbers = uniqueNumbers(citations.map(page => page.pageNumber));
+      if (context.startsWith("Document map:")) {
+        for (const page of mapped) {
+          if (!citations.some(item => item.pageNumber === page.pageNumber)) {
+            citations.push({ pageNumber: page.pageNumber, snippet: compactSnippet(page.text, 120) });
+          }
+        }
       }
       return {
         context,
-        pageNumbers: selected.map((page) => page.pageNumber),
+        pageNumbers,
+        citations,
         mode,
-        fragmentCount: selected.length
+        fragmentCount
       };
     }
 
-    const selectedFragments = selectRelevantFragments(normalizedPages, tokens, currentPage, maxPages);
-    let context = "Retrieved PDF excerpts:\n";
+    const candidates = mode === "nearby"
+      ? normalizedPages.filter(page => nearbyPageNumbers(currentPage).includes(page.pageNumber))
+      : normalizedPages;
+    const selectedFragments = selectRelevantFragments(candidates, tokens, Number(currentPage), maxPages, question, mode);
+    let context = `Reading anchor: [p. ${currentPage}]. Use the other supplied excerpts where relevant.\nRetrieved PDF excerpts:\n`;
+    if (!selectedFragments.length) return { context: "", pageNumbers: [], citations: [], mode, fragmentCount: 0 };
+    const citations = [];
     for (const fragment of selectedFragments) {
-      context = appendWithinBudget(
-        context,
-        `\n[p. ${fragment.pageNumber}]\n[excerpt ${fragment.fragmentNumber}]\n${fragment.text}\n`,
-        maxChars
-      );
+      context = appendExcerpt(context, fragment, maxChars, citations);
     }
     return {
       context,
-      pageNumbers: uniqueNumbers(selectedFragments.map((fragment) => fragment.pageNumber)),
+      pageNumbers: uniqueNumbers(citations.map(fragment => fragment.pageNumber)),
+      citations,
       mode,
-      fragmentCount: selectedFragments.length
+      fragmentCount: citations.length
     };
   }
 
-  function classifyQuestion(question, requestedMode = "") {
-    if (["current", "screenshot", "specific", "broad"].includes(requestedMode)) return requestedMode;
+  function classifyQuestion(question, requestedMode = "", currentPage) {
+    if (["current", "nearby", "contextual", "specific", "broad"].includes(requestedMode)) return requestedMode;
     const value = String(question || "");
-    if (/总结|概括|全文|整份|主要内容|核心观点|overview|summar|whole document|main idea/i.test(value)) return "broad";
-    if (/当前页|这一页|本页|current page|this page/i.test(value)) return "current";
+    if (/(?:只|仅)(?:限于?|关注|看|读|阅读|参考|基于|根据|依据|使用|分析|解释|总结|用|结合)?\s*(?:当前页|这一页|这页|本页)|\b(?:only|solely)\s+(?:(?:use|read|explain|summarize|look at|focused on|based on)\s+)?(?:the\s+)?(?:current|this)\s+page\b|\b(?:this|current) page only\b/i.test(value)) return "current";
+    if (/全文|整份|全篇|整个文档|整篇|整本|whole (?:document|pdf|paper)|entire (?:document|pdf|paper)|throughout the (?:document|paper)/i.test(value)) return "broad";
+    if (referencedPages(value).some(page => page !== Number(currentPage)) || /上下文|前后文|上文|下文|前文|后文|前后页|(?:上一|下一|前几|后几|前面几|后面几|其他|其它|相邻)页|跨页|前面(?:的|提到|讲到)|后面(?:的|提到|讲到)|\b(?:context|surrounding (?:pages|text)|earlier|later|cross-page|other pages|previous page|next page)\b/i.test(value)) return "contextual";
+    if (/当前页|这一页|这页|本页|current page|this page/i.test(value) || requestedMode === "screenshot") return "nearby";
+    if (/总结|概括|主要内容|核心观点|overview|summar|main idea/i.test(value)) return "broad";
     return "specific";
   }
 
-  function selectRelevantFragments(pages, tokens, currentPage, limit) {
+  function nearbyPageNumbers(currentPage) {
+    const page = Number(currentPage);
+    return [page, page - 1, page + 1].filter(number => Number.isSafeInteger(number) && number > 0);
+  }
+
+  function referencedPages(question) {
+    return uniqueNumbers([...String(question).matchAll(/第\s*(\d+)\s*页|\b(?:p\.|pages?\b)\s*(\d+)/gi)]
+      .map(match => Number(match[1] || match[2])).filter(page => page > 0));
+  }
+
+  function selectRelevantFragments(pages, tokens, currentPage, limit, question, mode) {
     const fragments = pages.flatMap((page) => pageFragments(page).map((fragment) => ({
       ...fragment,
       score: scorePage(fragment.text, tokens)
     })));
     const selected = [];
-    const add = (fragment) => {
-      if (fragment && !selected.some((item) => item.pageNumber === fragment.pageNumber && item.fragmentNumber === fragment.fragmentNumber)) {
+    const add = (fragment, distinctPage = true) => {
+      if (selected.length < limit && fragment && !selected.some((item) => item.pageNumber === fragment.pageNumber
+        && (distinctPage || item.fragmentNumber === fragment.fragmentNumber))) {
         selected.push(fragment);
       }
     };
-    const currentFragments = fragments.filter((fragment) => fragment.pageNumber === Number(currentPage));
-    currentFragments.sort((a, b) => b.score - a.score || a.fragmentNumber - b.fragmentNumber);
-    add(currentFragments[0]);
-    fragments
-      .filter((fragment) => fragment.score > 0)
-      .sort((a, b) => b.score - a.score || a.pageNumber - b.pageNumber || a.fragmentNumber - b.fragmentNumber)
-      .forEach(add);
-    if (selected.length < 2) {
-      const neighbors = fragments.filter((fragment) => Math.abs(fragment.pageNumber - Number(currentPage)) <= 1);
-      neighbors.sort((a, b) => Math.abs(a.pageNumber - Number(currentPage)) - Math.abs(b.pageNumber - Number(currentPage)));
-      neighbors.forEach(add);
-    }
-    return selected.slice(0, limit);
+    const ranked = fragments.sort((a, b) => b.score - a.score
+      || Math.abs(a.pageNumber - currentPage) - Math.abs(b.pageNumber - currentPage)
+      || a.pageNumber - b.pageNumber || a.fragmentNumber - b.fragmentNumber);
+    const bestByPage = new Map();
+    for (const fragment of ranked) if (!bestByPage.has(fragment.pageNumber)) bestByPage.set(fragment.pageNumber, fragment);
+    add(bestByPage.get(currentPage));
+    for (const page of referencedPages(question)) add(bestByPage.get(page));
+    const neighbors = nearbyPageNumbers(currentPage).slice(1).map(page => bestByPage.get(page)).filter(Boolean);
+    if (mode === "contextual" || mode === "nearby") neighbors.sort((a, b) => b.score - a.score).forEach(fragment => add(fragment));
+    for (const fragment of bestByPage.values()) if (fragment.score > 0) add(fragment);
+    for (const fragment of neighbors) add(fragment);
+    for (const fragment of ranked) if (fragment.score > 0) add(fragment, false);
+    return selected;
   }
 
   function pageFragments(page, size = 2400, overlap = 240) {
@@ -143,10 +174,15 @@
     return selected.slice(0, limit);
   }
 
-  function appendWithinBudget(current, addition, maxChars) {
-    const remaining = maxChars - current.length;
-    if (remaining <= 0) return current.slice(0, maxChars).trim();
-    return `${current}${addition.slice(0, remaining)}`.slice(0, maxChars).trim();
+  function appendExcerpt(current, excerpt, maxChars, citations) {
+    const { pageNumber, fragmentNumber, text } = excerpt;
+    const label = `\n[p. ${pageNumber}]\n${fragmentNumber ? `[excerpt ${fragmentNumber}]\n` : ""}`;
+    const remaining = maxChars - current.length - label.length;
+    if (remaining <= 0) return current;
+    const included = text.slice(0, remaining).trim();
+    if (!included) return current;
+    citations.push({ pageNumber, ...(fragmentNumber ? { fragmentNumber } : {}), snippet: compactSnippet(included, 120) });
+    return current + label + included;
   }
 
   function uniqueNumbers(values) {
@@ -195,5 +231,5 @@
     return Number.isFinite(number) ? Math.min(maximum, Math.max(minimum, Math.round(number))) : fallback;
   }
 
-  return { pageTextFromItems, selectPdfContext, classifyQuestion, pageFragments, queryTokens };
+  return { pageTextFromItems, selectPdfContext, classifyQuestion, nearbyPageNumbers, pageFragments, queryTokens };
 });

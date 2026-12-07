@@ -43,16 +43,30 @@
     }
 
     const prepared = prepareRichText(content);
+    const images = [];
+    const renderer = new globalThis.marked.Renderer();
+    renderer.image = (href, _title, alt) => {
+      const index = images.push({ href, alt }) - 1;
+      return `<span data-lexiloop-image="${index}"></span>`;
+    };
     const rendered = globalThis.marked.parse(prepared.markdown, {
       gfm: true,
       breaks: true,
+      renderer,
       async: false
     });
-    container.innerHTML = globalThis.DOMPurify.sanitize(rendered, {
+    const fragment = globalThis.DOMPurify.sanitize(rendered, {
+      RETURN_DOM_FRAGMENT: true,
       USE_PROFILES: { html: true },
-      FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "option", "iframe", "object", "embed"],
-      FORBID_ATTR: ["style"]
+      FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "option", "iframe", "object", "embed", "img", "video", "audio", "source"],
+      FORBID_ATTR: ["style", "src", "srcset", "poster"]
     });
+    fragment.querySelectorAll("[data-lexiloop-image]").forEach((placeholder) => {
+      const image = images[Number(placeholder.dataset.lexiloopImage)];
+      const display = image && answerImage(image.href, image.alt);
+      placeholder.replaceWith(display || document.createTextNode(image?.alt || "图片不可用"));
+    });
+    container.replaceChildren(fragment);
     restoreMath(container, prepared.math);
     secureLinks(container);
   }
@@ -122,7 +136,86 @@
     });
   }
 
-  const api = Object.freeze({ prepareRichText, renderInto });
+  function answerImage(source, alt = "AI 返回的图片", offerDownload = false) {
+    if (typeof source !== "string" || source.length > 24_000_000) return null;
+    const inline = source.match(/^data:image\/(png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i);
+    let url;
+    if (!inline) {
+      if (source.length > 8192) return null;
+      try { url = new URL(source); } catch { return null; }
+      if (url.protocol !== "https:" || url.username || url.password) return null;
+    }
+    const item = document.createElement("span");
+    item.className = "pdf-ai-answer-image";
+    const image = document.createElement("img");
+    image.alt = alt || "AI 返回的图片";
+    image.decoding = "async";
+    image.referrerPolicy = "no-referrer";
+    image.addEventListener("error", () => {
+      const unavailable = document.createElement("span");
+      unavailable.textContent = "图片加载失败";
+      image.replaceWith(unavailable);
+    }, { once: true });
+    if (inline) {
+      image.src = source;
+      item.appendChild(image);
+      if (offerDownload) {
+        const download = document.createElement("a");
+        download.href = source;
+        download.download = `lexiloop-ai-${Date.now()}.${inline[1].toLowerCase()}`;
+        download.textContent = "保存图片";
+        item.appendChild(download);
+      }
+    } else {
+      const load = document.createElement("button");
+      load.type = "button";
+      load.className = "pdf-ai-message-action";
+      load.textContent = `加载图片 · ${url.hostname}`;
+      load.title = image.alt;
+      load.addEventListener("click", () => {
+        image.src = url.href;
+        load.replaceWith(image);
+      }, { once: true });
+      item.appendChild(load);
+    }
+    return item;
+  }
+
+  function pageReferences(value) {
+    return [...String(value || "").matchAll(/\[p\.\s*(\d+)(?:\s*[,，]\s*excerpt\s+(\d+))?\s*\]/gi)].map(match => ({
+      label: match[0], index: match.index, pageNumber: Number(match[1]), fragmentNumber: match[2] ? Number(match[2]) : null
+    }));
+  }
+
+  function linkPageReferences(container, maxPage, navigate) {
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.parentElement?.closest("a,button,pre,code,.pdf-ai-math") && /\[p\./i.test(node.nodeValue)) textNodes.push(node);
+    }
+    for (const node of textNodes) {
+      const text = node.nodeValue;
+      const references = pageReferences(text).filter(item => item.pageNumber > 0 && item.pageNumber <= maxPage);
+      if (!references.length) continue;
+      const fragment = document.createDocumentFragment();
+      let cursor = 0;
+      for (const reference of references) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "pdf-ai-citation";
+        button.textContent = reference.label;
+        button.title = `查看原文第 ${reference.pageNumber} 页`;
+        button.addEventListener("click", () => navigate(reference));
+        fragment.append(text.slice(cursor, reference.index), button);
+        cursor = reference.index + reference.label.length;
+      }
+      fragment.append(text.slice(cursor));
+      node.replaceWith(fragment);
+    }
+  }
+
+  const api = Object.freeze({ prepareRichText, renderInto, answerImage, pageReferences, linkPageReferences });
   globalThis.LexiLoopPdfAiRenderer = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

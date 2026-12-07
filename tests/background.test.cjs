@@ -19,7 +19,7 @@ function loadBackground(initialWords = [], overrides = {}) {
     runtime: {
       onInstalled: noopEvent,
       onStartup: noopEvent,
-      onMessage: noopEvent,
+      onMessage: recordEvent("message"),
       async sendMessage(message) {
         if (message.type === "READ_CLIPBOARD") {
           calls.clipboardReads += 1;
@@ -67,13 +67,15 @@ function loadBackground(initialWords = [], overrides = {}) {
   };
   const context = vm.createContext({
     AbortController,
+    Blob,
+    indexedDB: overrides.indexedDB,
     URL,
     URLSearchParams,
     chrome,
     clearTimeout,
     console,
     crypto: crypto.webcrypto,
-    fetch,
+    fetch: overrides.fetch || fetch,
     importScripts() {},
     setTimeout
   });
@@ -82,16 +84,62 @@ function loadBackground(initialWords = [], overrides = {}) {
   const metadataFilename = path.join(__dirname, "..", "paper-metadata.js");
   const providersFilename = path.join(__dirname, "..", "translation-providers.js");
   const vocabIoFilename = path.join(__dirname, "..", "vocab-io.js");
-  const source = `${fs.readFileSync(libraryFilename, "utf8")}\n${fs.readFileSync(metadataFilename, "utf8")}\n${fs.readFileSync(providersFilename, "utf8")}\n${fs.readFileSync(vocabIoFilename, "utf8")}\n${fs.readFileSync(filename, "utf8")}\n` +
-    "globalThis.__test = { extractYoudaoMeanings, readYoudaoWebTranslation, queueRecordLookup, queueWordMutation, queueWordsImport, normalizeSource, shouldRecordLookup, translatePdfBatchTexts, translateWithYoudao, isLikelyPdfTab, isRemotePdfUrl, isPdfResponse, openPdfReader, maybeOpenPdfReader, handleTranslateCommand, resolveTarget, preferredTargetLanguage };";
+  const historyFilename = path.join(__dirname, "..", "pdf-ai-history.js");
+  const source = [libraryFilename, metadataFilename, providersFilename, vocabIoFilename, historyFilename, filename]
+    .map(file => fs.readFileSync(file, "utf8")).join("\n") +
+    "\nglobalThis.__test = { translateAndRecord, extractYoudaoMeanings, readYoudaoWebTranslation, queueRecordLookup, queueWordMutation, queueWordsImport, normalizeSource, shouldRecordLookup, translatePdfBatchTexts, translateWithYoudao, isLikelyPdfTab, isRemotePdfUrl, isPdfResponse, openPdfReader, maybeOpenPdfReader, handleTranslateCommand, resolveTarget, preferredTargetLanguage, queuePdfAiHistoryChange };";
   vm.runInContext(source, context, { filename });
-  return { api: context.__test, calls, state, listeners };
+  return { api: context.__test, calls, state, listeners, library: context.LexiLoopPdfLibrary };
 }
+
+test("library trash keeps reading data and cleans only the explicitly listed copies", { skip: !process.env.LEXILOOP_TEST_DEPS }, async () => {
+  const { IDBFactory } = require(process.env.LEXILOOP_TEST_DEPS + "/fake-indexeddb");
+  const { listeners, library, state } = loadBackground([], { indexedDB: new IDBFactory() });
+  const call = (type, args = {}) => new Promise(resolve => {
+    assert.equal(listeners.message({ type, ...args }, { url: "chrome-extension://test/sidepanel.html" }, resolve), true);
+  });
+  const paper = { id: "a", title: "Document", pageCount: 12, currentPage: 7, sourceType: "local" };
+  await library.keepPdfBlob("a", new Blob(["%PDF-1.7"]));
+  await library.putPdfIndex("a", { pages: [{ pageNumber: 7, text: "Page text" }] });
+  await library.keepPdfBlob("b", new Blob(["%PDF-second"]));
+  await call("PDF_LIBRARY_UPSERT", { paper });
+  assert.equal((await call("PDF_LIBRARY_REMOVE", { id: "a" })).papers.length, 0);
+  assert.ok(await library.getPdfBlob("a"));
+  assert.equal((await call("PDF_LIBRARY_UPSERT", { paper, existingOnly: true })).ok, false);
+  assert.equal((await call("PDF_LIBRARY_RESTORE", { id: "a" })).trash.length, 0);
+  assert.equal(state.lexiloopPdfLibrary[0].currentPage, 7);
+  assert.equal((await library.getPdfIndex("a")).pages[0].text, "Page text");
+  await call("PDF_LIBRARY_REMOVE", { id: "a" });
+  assert.equal((await call("PDF_LIBRARY_PURGE", { ids: ["a", "b"] })).trash.length, 0);
+  assert.equal(await library.getPdfBlob("a"), null);
+  assert.equal(await library.getPdfIndex("a"), undefined);
+  assert.ok(await library.getPdfBlob("b"));
+});
 
 function readStorageState(state, keys) {
   const requested = Array.isArray(keys) ? keys : [keys];
   return Object.fromEntries(requested.map((key) => [key, structuredClone(state[key])]).filter(([, value]) => value !== undefined));
 }
+
+test("concurrent tabs append to PDF history without losing documents or duplicating messages", async () => {
+  const { api, state } = loadBackground();
+  const change = (id, texts, create = true) => ({
+    create,
+    conversation: { id, messages: texts.map(content => ({ id: content, role: "user", content })) }
+  });
+  await Promise.all([
+    api.queuePdfAiHistoryChange("one", change("chat", ["question A"])),
+    api.queuePdfAiHistoryChange("two", change("chat", ["separate PDF"])),
+    api.queuePdfAiHistoryChange("one", change("chat", ["question B"], false)),
+    api.queuePdfAiHistoryChange("one", change("chat", ["question A", "answer A"], false))
+  ]);
+  assert.deepEqual(state.lexiloopPdfAiHistory.one.conversations[0].messages.map(m => m.id),
+    ["question A", "question B", "answer A"]);
+  assert.ok(state.lexiloopPdfAiHistory.two);
+  await api.queuePdfAiHistoryChange("one", { ...change("replacement", []), removeId: "chat" });
+  await assert.rejects(api.queuePdfAiHistoryChange("one", change("chat", ["late answer"], false)), /已在其他标签页/);
+  assert.deepEqual(state.lexiloopPdfAiHistory.one.conversations.map(c => c.id), ["replacement"]);
+});
 
 test('review and delete never overwrite a concurrent lookup; stale grades are rejected', async () => {
   const { api, state } = loadBackground();
@@ -138,11 +186,56 @@ test("parses phonetic dictionary meanings by part of speech", () => {
   assert.deepEqual(
     structuredClone(api.extractYoudaoMeanings(response)),
     [
-      { partOfSpeech: "n.", definitions: ["循环；环状物"] },
+      { partOfSpeech: "n.", definitions: ["循环", "环状物"] },
       { partOfSpeech: "v.", definitions: ["使循环"] }
     ]
   );
   assert.equal(api.readYoudaoWebTranslation(response), "循环");
+});
+
+test("把扁平词义和基础词条合并，保留不同词性的独立义项", () => {
+  const { api } = loadBackground();
+  const data = {
+    expand_ec: { word: [{ transList: [
+      { content: { detailPos: "cn. (常pl.)" }, trans: "银行" },
+      { content: { detailPos: "cn.", trans: "储蓄罐" } },
+      { content: { detailPos: "cn.", sents: [] }, trans: "" },
+      { content: { detailPos: "vt.&vi." }, trans: "倾斜飞行" }
+    ] }] },
+    ec: { word: [{ trs: [
+      { tr: [{ l: { i: ["n. 银行；河岸（也指湖岸；水边）"] } }, { l: { i: ["n. 库存", "n. 沙洲"] } }] },
+      { tr: [{ l: { i: ["v. 存入银行；堆积"] } }] }
+    ] }] }
+  };
+  assert.deepEqual(structuredClone(api.extractYoudaoMeanings(data)), [
+    { partOfSpeech: "n.", definitions: ["银行", "河岸（也指湖岸；水边）", "库存", "沙洲", "储蓄罐"] },
+    { partOfSpeech: "v.", definitions: ["存入银行", "堆积", "倾斜飞行"] }
+  ]);
+});
+
+test("选中带标点的单词仍返回并收录完整词义，保留选中文字和来源", async () => {
+  const requests = [];
+  const { api, state } = loadBackground([], { fetch: async (url) => {
+    requests.push(String(url));
+    return { ok: true, async json() {
+      return {
+        expand_ec: { word: [{ transList: [
+          { content: { detailPos: "cn." }, trans: "银行" },
+          { content: { detailPos: "cn." }, trans: "河岸" }
+        ] }] },
+        web_trans: { "web-translation": [{ trans: [{ value: "银行" }] }] }
+      };
+    } };
+  } });
+  const { result } = await api.translateAndRecord("“bank,”", {
+    target: "auto", source: { title: "Sample", url: "https://example.com" }, context: "She sat on the river bank."
+  });
+  assert.deepEqual(requests, ["https://dict.youdao.com/jsonapi?q=bank"]);
+  assert.equal(result.original, "“bank,”");
+  assert.equal(state.lexiloopWords[0].original, "bank");
+  assert.deepEqual(state.lexiloopWords[0].meanings[0].definitions, ["银行", "河岸"]);
+  assert.equal(state.lexiloopWords[0].lookups[0].source.url, "https://example.com");
+  assert.equal(state.lexiloopWords[0].lookups[0].context, "She sat on the river bank.");
 });
 
 test("serializes repeated lookups and preserves both source records", async () => {

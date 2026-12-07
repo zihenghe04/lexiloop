@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LexiLoop PDF 阅读器</title>
-  <link rel="stylesheet" href="../vendor/katex/katex.min.css?v=984832551">
-  <link rel="stylesheet" href="../pdf-reader.css?v=984832551">
-  <link rel="stylesheet" href="../content.css?v=984832551">
-  <link rel="stylesheet" href="../workspace-ui.css?v=984832551">
-  <link rel="stylesheet" href="../motion.css?v=984832551">
-  <link rel="stylesheet" href="../ui-shell.css?v=984832551">
+  <link rel="stylesheet" href="../vendor/katex/katex.min.css?v=628910972">
+  <link rel="stylesheet" href="../pdf-reader.css?v=628910972">
+  <link rel="stylesheet" href="../content.css?v=628910972">
+  <link rel="stylesheet" href="../workspace-ui.css?v=628910972">
+  <link rel="stylesheet" href="../motion.css?v=628910972">
+  <link rel="stylesheet" href="../ui-shell.css?v=628910972">
 </head>
 <body data-preview-generated="scripts/build-reader-preview.cjs">
   <header class="reader-toolbar">
@@ -289,11 +289,26 @@
         </div>
         <form class="pdf-ai-form" id="aiQuestionForm">
           <label for="aiQuestionInput">提问</label>
-          <div>
-            <textarea id="aiQuestionInput" rows="2" placeholder="询问当前页或整份文档"></textarea>
-            <button id="sendAiQuestionButton" type="submit" title="发送" aria-label="发送 PDF 问题">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 4 17 8-17 8 3-8-3-8Z"/><path d="M7 12h14"/></svg>
-            </button>
+          <input type="file" id="aiImageInput" accept="image/png,image/jpeg,image/webp" hidden>
+          <div class="pdf-ai-composer">
+            <div class="pdf-ai-draft-image" id="aiDraftImage" hidden>
+              <img id="aiDraftImagePreview" alt="">
+              <span id="aiDraftImageLabel"></span>
+              <button class="pdf-ai-composer-tool" id="removeAiImageButton" type="button" title="移除图片" aria-label="移除图片">×</button>
+            </div>
+            <textarea id="aiQuestionInput" rows="2" placeholder="询问 PDF，也可以粘贴图片"></textarea>
+            <div class="pdf-ai-composer-tools">
+              <button class="pdf-ai-composer-tool" id="attachAiImageButton" type="button" title="添加图片（也可直接粘贴）" aria-label="添加图片">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 17 5-5 4 4 3-3 6 6"/><circle cx="15" cy="9" r="1"/></svg>
+              </button>
+              <button class="pdf-ai-composer-tool pdf-ai-generate-image" id="generateAiImageButton" type="button" aria-pressed="false" title="本次生成图片（ChatGPT 订阅或支持生图的 Responses API）">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3ZM19 14v6m-3-3h6"/></svg>
+                <span>生成图片</span>
+              </button>
+              <button id="sendAiQuestionButton" type="submit" title="发送" aria-label="发送 PDF 问题">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 4 17 8-17 8 3-8-3-8Z"/><path d="M7 12h14"/></svg>
+              </button>
+            </div>
           </div>
         </form>
       </aside>
@@ -375,29 +390,29 @@
   </div>
 
   <div class="reader-toast" id="readerToast" role="status"></div>
-  <script src="pdf-reader-preview-mocks.js?v=984832551"></script>
-  <script src="../vendor/marked/marked.min.js?v=984832551"></script>
-  <script src="../vendor/dompurify/purify.min.js?v=984832551"></script>
-  <script src="../vendor/katex/katex.min.js?v=984832551"></script>
-  <script src="../motion.js?v=984832551"></script>
-  <script src="../pdf-library.js?v=984832551"></script>
-  <script src="../pdf-index.js?v=984832551"></script>
-  <script src="../pdf-layout.js?v=984832551"></script>
-  <script src="../pdf-bilingual.js?v=984832551"></script>
-  <script src="../pdf-inline.js?v=984832551"></script>
-  <script src="../pdf-vocab.js?v=984832551"></script>
-  <script src="../pdf-figures.js?v=984832551"></script>
-  <script src="../pdf-ai-context.js?v=984832551"></script>
-  <script src="../pdf-ai-history.js?v=984832551"></script>
-  <script src="../pdf-ai-panel.js?v=984832551"></script>
-  <script src="../pdf-ai-renderer.js?v=984832551"></script>
-  <script src="../pdf-selection.js?v=984832551"></script>
-  <script src="../pdf-find.js?v=984832551"></script>
-  <script src="../pdf-textlayer.js?v=984832551"></script>
-  <script src="../pdf-zoom.js?v=984832551"></script>
-  <script src="../reader-center.js?v=984832551"></script>
-  <script src="../pdf-reader.js?v=984832551"></script>
-  <script src="../knowledge-ui.js?v=984832551"></script>
-  <script src="../content.js?v=984832551"></script>
+  <script src="pdf-reader-preview-mocks.js?v=628910972"></script>
+  <script src="../vendor/marked/marked.min.js?v=628910972"></script>
+  <script src="../vendor/dompurify/purify.min.js?v=628910972"></script>
+  <script src="../vendor/katex/katex.min.js?v=628910972"></script>
+  <script src="../motion.js?v=628910972"></script>
+  <script src="../pdf-library.js?v=628910972"></script>
+  <script src="../pdf-index.js?v=628910972"></script>
+  <script src="../pdf-layout.js?v=628910972"></script>
+  <script src="../pdf-bilingual.js?v=628910972"></script>
+  <script src="../pdf-inline.js?v=628910972"></script>
+  <script src="../pdf-vocab.js?v=628910972"></script>
+  <script src="../pdf-figures.js?v=628910972"></script>
+  <script src="../pdf-ai-context.js?v=628910972"></script>
+  <script src="../pdf-ai-history.js?v=628910972"></script>
+  <script src="../pdf-ai-panel.js?v=628910972"></script>
+  <script src="../pdf-ai-renderer.js?v=628910972"></script>
+  <script src="../pdf-selection.js?v=628910972"></script>
+  <script src="../pdf-find.js?v=628910972"></script>
+  <script src="../pdf-textlayer.js?v=628910972"></script>
+  <script src="../pdf-zoom.js?v=628910972"></script>
+  <script src="../reader-center.js?v=628910972"></script>
+  <script src="../pdf-reader.js?v=628910972"></script>
+  <script src="../knowledge-ui.js?v=628910972"></script>
+  <script src="../content.js?v=628910972"></script>
 </body>
 </html>

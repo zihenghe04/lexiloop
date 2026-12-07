@@ -1,11 +1,23 @@
 (() => {
   const LIBRARY_KEY = "lexiloopPdfLibrary";
+  const TRASH_KEY = "lexiloopPdfTrash";
   const DATABASE_NAME = "lexiloopPdfFiles";
   const DATABASE_VERSION = 2;
   const FILE_STORE = "files";
   const INDEX_STORE = "indexes";
   const VALID_STATUSES = new Set(["unread", "reading", "finished"]);
   const VALID_INDEX_STATUSES = new Set(["idle", "indexing", "ready", "needs-ocr", "error"]);
+
+  function localPdfTitle(fileName, savedTitle, embeddedTitle, titleEdited = false) {
+    const name = clean(fileName, 500).replace(/\.pdf$/i, "").trim();
+    const saved = clean(savedTitle, 500);
+    const embedded = clean(embeddedTitle, 500);
+    if (!name || (titleEdited && saved)) return saved || embedded || name || "PDF 文档";
+    if (!saved || saved === embedded
+      || /^(?:microsoft\s+powerpoint\b|powerpoint\s+presentation\b|ppt(?:x)?(?:[_\s-]*\d))/i.test(saved)
+      || ["PDF 文档", "PDF 文献", "未命名文献"].includes(saved)) return name;
+    return saved;
+  }
 
   function normalizePaper(value) {
     if (!value || typeof value !== "object") return null;
@@ -24,7 +36,10 @@
     return {
       id,
       fingerprint: clean(value.fingerprint, 500),
-      title: clean(value.title || value.fileName || "未命名文献", 500),
+      title: sourceType === "local" && value.fileName
+        ? localPdfTitle(value.fileName, value.title, "", value.titleEdited)
+        : clean(value.title || value.fileName || "未命名文献", 500),
+      titleEdited: value.titleEdited === true,
       authors: list(value.authors, 30, 160),
       year: normalizeYear(value.year),
       venue: clean(value.venue, 300),
@@ -68,6 +83,16 @@
     return input
       .map(normalizePaper)
       .filter((paper) => paper && !seen.has(paper.id) && seen.add(paper.id));
+  }
+
+  function normalizeTrash(value) {
+    const seen = new Set();
+    return (Array.isArray(value) ? value : []).flatMap(item => {
+      const paper = normalizePaper(item?.paper);
+      if (!paper || seen.has(paper.id)) return [];
+      seen.add(paper.id);
+      return [{ paper, removedAt: validDate(item.removedAt) }];
+    }).sort((a, b) => b.removedAt.localeCompare(a.removedAt));
   }
 
   function findPaper(library, reference = {}) {
@@ -134,6 +159,7 @@
       ...existing,
       ...changes,
       id: existing.id,
+      titleEdited: existing.titleEdited || (typeof changes?.title === "string" && changes.title.trim() !== existing.title),
       addedAt: existing.addedAt,
       updatedAt: new Date().toISOString(),
       authors: changes?.authors === undefined ? existing.authors : changes.authors,
@@ -318,6 +344,24 @@
     return runStoreTransaction(FILE_STORE, "readwrite", (store) => store.put({ id, blob, updatedAt: Date.now() }));
   }
 
+  async function keepPdfBlob(id, blob) {
+    if (!(blob instanceof Blob)) throw new Error("PDF 文件无效");
+    const database = await openFileDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = database.transaction(FILE_STORE, "readwrite");
+      const store = transaction.objectStore(FILE_STORE);
+      const existing = store.getKey(id);
+      existing.onsuccess = () => {
+        if (existing.result === undefined) store.put({ id, blob, updatedAt: Date.now() });
+      };
+      transaction.oncomplete = () => { database.close(); resolve(); };
+      transaction.onabort = () => {
+        database.close();
+        reject(transaction.error || new Error("本地 PDF 写入已取消"));
+      };
+    });
+  }
+
   async function getPdfBlob(id) {
     const record = await runStoreTransaction(FILE_STORE, "readonly", (store) => store.get(id));
     return record?.blob instanceof Blob ? record.blob : null;
@@ -327,10 +371,16 @@
     return runStoreTransaction(FILE_STORE, "readwrite", (store) => store.delete(id));
   }
 
-  async function putPdfIndex(id, index) {
+  async function putPdfIndex(id, index, options = {}) {
     const paperId = clean(id, 500);
     if (!paperId || !index || typeof index !== "object") throw new Error("PDF 索引无效");
-    return runStoreTransaction(INDEX_STORE, "readwrite", (store) => store.put({ ...index, id: paperId }));
+    const write = () => runStoreTransaction(INDEX_STORE, "readwrite", (store) => store.put({ ...index, id: paperId }));
+    if (!options.requirePaper) return write();
+    return lockAssets(async () => {
+      const stored = await chrome.storage.local.get(LIBRARY_KEY);
+      if (normalizeLibrary(stored[LIBRARY_KEY]).some(item => item.id === paperId)) return write();
+      return null;
+    });
   }
 
   async function getPdfIndex(id) {
@@ -392,6 +442,32 @@
     return runStoreTransaction(INDEX_STORE, "readwrite", (store) => store.delete(clean(id, 500)));
   }
 
+  async function purgePdfAssets(ids) {
+    if (!ids.length) return;
+    return lockAssets(() => deletePdfAssets(ids));
+  }
+
+  function lockAssets(work) {
+    return globalThis.navigator?.locks?.request
+      ? navigator.locks.request('lexiloop-pdf-assets', work) : work();
+  }
+
+  async function deletePdfAssets(ids) {
+    const database = await openFileDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = database.transaction([FILE_STORE, INDEX_STORE], "readwrite");
+      transaction.oncomplete = () => { database.close(); resolve(); };
+      transaction.onabort = () => {
+        database.close();
+        reject(transaction.error || new Error("清理 PDF 文件和索引失败"));
+      };
+      for (const name of [FILE_STORE, INDEX_STORE]) {
+        const store = transaction.objectStore(name);
+        for (const id of ids) store.delete(id);
+      }
+    });
+  }
+
   async function clearPdfIndexes() {
     return runStoreTransaction(INDEX_STORE, "readwrite", (store) => store.clear());
   }
@@ -428,8 +504,11 @@
 
   const api = Object.freeze({
     LIBRARY_KEY,
+    TRASH_KEY,
+    localPdfTitle,
     normalizePaper,
     normalizeLibrary,
+    normalizeTrash,
     findPaper,
     upsertPaper,
     patchPaper,
@@ -444,6 +523,7 @@
     normalizeDoi,
     normalizeArxivId,
     putPdfBlob,
+    keepPdfBlob,
     getPdfBlob,
     deletePdfBlob,
     putPdfIndex,
@@ -452,6 +532,7 @@
     scanPdfIndexes,
     getPdfIndexSummaries,
     deletePdfIndex,
+    purgePdfAssets,
     clearPdfIndexes
   });
 

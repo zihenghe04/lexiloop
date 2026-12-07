@@ -126,11 +126,11 @@ export default function WordsPage({ active = true, words, scope, onClearScope, o
 
   return (
     <div className="page-content words-page">
-      <div className="page-heading"><div><span className="eyebrow">WORDS WITH A STORY</span><h1>你的词汇轨迹</h1></div><span className="count-badge">{words.length} 个词</span></div>
+      <header className="page-head"><h1>词库</h1><span className="meta-count">{words.length}</span></header>
       {scope ? <div className="scope-banner"><Icon name="library" size={14} /><span><small>来自这篇文献</small><strong>{scope.title}</strong></span><button type="button" onClick={onClearScope} aria-label="显示全部词条"><Icon name="close" size={13} /></button></div> : null}
       <div className="flex items-center gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5 focus-within:border-primary">
-          <Icon name="search" size={15} className="shrink-0 text-muted-foreground" />
+        <div className="search-field">
+          <Icon name="search" size={15} className="shrink-0" />
           <input
             ref={inputRef}
             value={query}
@@ -165,7 +165,7 @@ export default function WordsPage({ active = true, words, scope, onClearScope, o
 
       {list.length ? (
         <ul className="word-list">
-          {list.map((word) => {
+          {list.map((word, index) => {
             const key = word.id || word.original;
             const open = openIds.has(key);
             const phonetics = formatPhonetics(word.phonetics);
@@ -174,7 +174,8 @@ export default function WordsPage({ active = true, words, scope, onClearScope, o
             return (
               <li
                 key={key}
-                className="word-row group"
+                className={`word-row group${index < 6 ? " enter-row" : ""}`}
+                style={index < 6 ? { animationDelay: `${index * 28}ms` } : undefined}
                 data-open={open ? "true" : "false"}
               >
                 <button
@@ -194,7 +195,7 @@ export default function WordsPage({ active = true, words, scope, onClearScope, o
                     <span className="flex items-baseline gap-2">
                       <span className="min-w-0 truncate text-ui font-medium text-foreground">{word.original}</span>
                       {phonetics ? (
-                        <span className="shrink-0 truncate text-[11px] text-muted-foreground">{phonetics}</span>
+                        <span className="phonetic shrink-0 truncate">{phonetics}</span>
                       ) : null}
                       <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground row-swap">
                         {formatRelative(word.updatedAt)}

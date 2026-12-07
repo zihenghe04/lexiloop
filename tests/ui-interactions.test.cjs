@@ -48,7 +48,7 @@ test("词库主点击是展开词条，不是跳去查词页", () => {
 test("词库展开面板用 grid-rows 过渡，并遵守减少动态效果", () => {
   const css = read("ui/src/styles/app.css");
   assert.match(css, /\.word-row__panel\s*\{[\s\S]*?grid-template-rows:\s*0fr/);
-  assert.match(css, /prefers-reduced-motion[\s\S]*\.word-row__panel/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce[\s\S]*?\*[^{}]*\{[^}]*transition-duration:\s*0\.01ms\s*!important/);
 });
 
 test("继续阅读的进度是数字，不会再渲染 NaN%", () => {
@@ -60,7 +60,7 @@ test("继续阅读的进度是数字，不会再渲染 NaN%", () => {
 test("文献库列表不再用逐条灰色卡片，改为连续行", () => {
   const library = read("ui/src/pages/LibraryPage.jsx");
   assert.match(library, /className="library-list mt-3"/);
-  assert.match(library, /className="library-row group"/);
+  assert.match(library, /className=(?:"library-row group"|\{\x60library-row group\$\{)/);
   assert.doesNotMatch(library, /overflow-hidden rounded-lg border border-border bg-background">\s*\n\s*\{list\.map/);
 });
 

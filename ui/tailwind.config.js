@@ -57,15 +57,14 @@ export default {
       },
       fontFamily: {
         sans: [
-          "-apple-system",
-          "BlinkMacSystemFont",
-          "SF Pro Text",
+          "Geist",
           "PingFang SC",
           "Hiragino Sans GB",
-          "Microsoft YaHei",
+          "Noto Sans SC",
           "system-ui",
           "sans-serif"
-        ]
+        ],
+        mono: ["Geist Mono", "SF Mono", "ui-monospace", "monospace"]
       }
     }
   },

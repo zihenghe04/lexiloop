@@ -29,13 +29,20 @@ const EFFORTS = [
   { value: "max", label: "极高" }
 ];
 
+function modelIdsOf(list) {
+  return [...new Set((Array.isArray(list) ? list : []).map((item) => {
+    if (typeof item === "string") return item.trim();
+    return String(item?.id || item?.model || item?.slug || "").trim();
+  }).filter(Boolean))];
+}
+
 const PRESETS = [
   { id: "openai", name: "OpenAI", protocol: "openai", endpoint: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
   { id: "anthropic", name: "Anthropic", protocol: "anthropic", endpoint: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5" },
   { id: "responses", name: "OpenAI Responses", protocol: "responses", endpoint: "https://api.openai.com/v1", model: "gpt-5" },
   { id: "deepseek", name: "DeepSeek", protocol: "openai", endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
   { id: "anthropic-compat", name: "Anthropic 兼容服务（示例）", protocol: "anthropic", endpoint: "https://api.example.com/v1", model: "claude-sonnet-5-5" },
-  { id: "chatgpt", name: "ChatGPT 订阅", kind: "subscription", auth: "chatgpt", protocol: "responses", endpoint: "https://chatgpt.com/backend-api/codex", model: "gpt-5" },
+  { id: "chatgpt", name: "ChatGPT 订阅", kind: "subscription", auth: "chatgpt", protocol: "responses", endpoint: "https://chatgpt.com/backend-api/codex", model: "" },
   { id: "grok", name: "Grok 订阅", kind: "subscription", auth: "grok", protocol: "responses", endpoint: "https://api.x.ai/v1", model: "grok-4.7" },
   { id: "blank", name: "自定义连接", protocol: "openai", endpoint: "", model: "" }
 ];
@@ -58,6 +65,20 @@ const LANGUAGES = [
 
 function newConnectionId() {
   return `c_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function connectionModelSummary(item, config = {}, roles) {
+  const ai = item.kind === "subscription"
+    ? config.pdfAiOAuthModel || config.pdfAiModel
+    : config.pdfAiModel || config.openaiModel;
+  const translation = item.kind === "subscription"
+    ? config.translationOAuthModel || ai
+    : config.openaiModel;
+  if (roles.translation === item.id && roles.ai === item.id && translation !== ai) {
+    return `翻译 ${translation || "未设置"} · AI ${ai || "未设置"}`;
+  }
+  const model = roles.translation === item.id ? translation : ai || translation;
+  return model || "未设置模型";
 }
 
 // 预设和 CC Switch 导入共用同一份配置结构，避免两条路径写出的字段不一致
@@ -106,6 +127,10 @@ export default function SettingsPage({
   const [stats, setStats] = useState(null);
   const [ccSwitch, setCcSwitch] = useState({ open: false, loading: false, items: [], missing: false, error: "", selected: [], busy: false });
   const restoreRef = useRef(null);
+  const folderRestoreRef = useRef(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupProgress, setBackupProgress] = useState("");
+  const [pendingRestore, setPendingRestore] = useState(null);
 
   const connections = translation?.connections || [];
   const roles = translation?.roles || { translation: "", ai: "" };
@@ -241,14 +266,15 @@ export default function SettingsPage({
     }
   };
 
-  const test = async () => {
+  const test = async (role) => {
     if (!draft || busy) return;
+    const label = role === "ai" ? "PDF AI" : "翻译";
     setBusy(true);
     try {
-      const result = await testProvider(draft.config, draft.apiKey || undefined);
-      showToast(result.message || "连接正常");
+      const result = await testProvider(draft.config, draft.apiKey || undefined, role);
+      showToast(`${label}测试通过${result.model ? ` · ${result.model}` : ""}`);
     } catch (error) {
-      showToast(error.message, { tone: "error" });
+      showToast(`${label}测试失败：${error.message}`, { tone: "error" });
     } finally {
       setBusy(false);
     }
@@ -259,10 +285,28 @@ export default function SettingsPage({
     setBusy(true);
     try {
       const result = isSubscriptionDraft
-        ? await oauthAccount(draft.config.pdfAiAuth === "grok" ? "grok" : "chatgpt", "models")
+        ? await oauthAccount(subscriptionProvider(draft), "models")
         : await listModels(draft.config, draft.apiKey || undefined);
-      setModels(Array.isArray(result.models) ? result.models : []);
-      if (!result.models?.length) showToast("没有取到模型列表，可直接手填模型名");
+      const ids = modelIdsOf(result.models);
+      setModels(ids);
+      if (!ids.length) {
+        showToast(result.warning || "没有取到模型列表，可直接手填模型名");
+        return;
+      }
+      if (!isSubscriptionDraft) return;
+      const translation = draft.config.translationOAuthModel || draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || "";
+      const ai = draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || draft.config.openaiModel || "";
+      const patch = {};
+      if (!ids.includes(translation)) patch.translationOAuthModel = ids[0];
+      if (!ids.includes(ai)) {
+        patch.pdfAiOAuthModel = ids[0];
+        patch.pdfAiModel = ids[0];
+      }
+      if (Object.keys(patch).length) {
+        patchConfig(patch);
+        const rejected = [translation, ai].find((item) => item && !ids.includes(item));
+        showToast(`${rejected || "当前模型"} 不在订阅可用列表里，已填入 ${ids[0]}。点保存后再生效。`);
+      }
     } catch (error) {
       showToast(error.message, { tone: "error" });
     } finally {
@@ -274,7 +318,7 @@ export default function SettingsPage({
     if (!isSubscriptionDraft || busy) return;
     setBusy(true);
     try {
-      const provider = draft.config.pdfAiAuth === "grok" ? "grok" : "chatgpt";
+      const provider = subscriptionProvider(draft);
       const result = await oauthAccount(provider, "status");
       setOauthStatus(result);
       if (result.pending && result.userCode) showToast(`请在授权页面输入代码：${result.userCode}`);
@@ -290,7 +334,7 @@ export default function SettingsPage({
     if (!isSubscriptionDraft || busy) return;
     setBusy(true);
     try {
-      const provider = draft.config.pdfAiAuth === "grok" ? "grok" : "chatgpt";
+      const provider = subscriptionProvider(draft);
       const result = await oauthAccount(provider, "login");
       setOauthStatus(result);
       showToast(result.userCode ? `授权代码：${result.userCode}` : "已打开登录页面");
@@ -314,76 +358,97 @@ export default function SettingsPage({
 
   const updateRole = async (role, id) => {
     try {
-      await assignRoles({ ...roles, [role]: id });
+      await assignRoles({ [role]: id });
       await onRefreshTranslation();
     } catch (error) {
       showToast(error.message, { tone: "error" });
     }
   };
 
-  const startBackup = async () => {
+  const startBackup = async (light) => {
+    const backup = backupModule();
+    if (!backup?.exportData) { showToast("备份模块未加载，请重新加载扩展"); return; }
+    setBackupBusy(true);
     try {
-      const backup = backupModule();
-      if (!backup?.exportData) { showToast("备份模块未加载，请重新加载扩展"); return; }
-      const blob = await backup.exportData();
+      if (!light && typeof window.showDirectoryPicker === "function") {
+        const folder = await window.showDirectoryPicker({ mode: "readwrite" });
+        await backup.exportFolder(folder, (count) => setBackupProgress(`已写入 ${count} 个文件`));
+        showToast("完整备份文件夹已保存");
+        return;
+      }
+      const blob = await backup.exportData({ light });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `lexiloop-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      anchor.download = `lexiloop-${light ? "light" : "backup"}-${new Date().toISOString().slice(0, 10)}.json`;
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 2000);
-      showToast("已生成完整备份");
+      showToast(light ? "已生成轻量备份" : "已生成完整 JSON 备份");
     } catch (error) {
-      showToast(error.message, { tone: "error" });
+      if (error.name !== "AbortError") showToast(error.message, { tone: "error" });
+    } finally {
+      setBackupBusy(false);
+      setBackupProgress("");
     }
   };
 
-  const handleRestore = async (event) => {
+  const handleRestore = (event) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (file) setPendingRestore({ kind: "json", file });
+  };
+
+  const handleFolderRestore = (event) => {
+    const files = [...(event.target.files || [])];
+    event.target.value = "";
+    if (!files.length) return;
+    const parts = new Map(files.filter(file => file.webkitRelativePath.split("/").length === 2).map(file => [file.name, file]));
+    if (!parts.has("lexiloop-backup.json")) {
+      showToast("请选择包含 lexiloop-backup.json 的备份子文件夹", { tone: "error" });
+      return;
+    }
+    setPendingRestore({ kind: "folder", parts });
+  };
+
+  const confirmRestore = async () => {
     const backup = backupModule();
-    if (!backup?.importData) { showToast("备份模块未加载，请重新加载扩展", { tone: "error" }); return; }
+    if (!pendingRestore || backupBusy) return;
+    if (!backup?.recover) { showToast("备份模块未加载，请重新加载扩展", { tone: "error" }); return; }
+    setBackupBusy(true);
     try {
-      showToast("正在恢复，期间请勿关闭页面");
-      await backup.importData(file);
+      if (pendingRestore.kind === "folder") await backup.importFolder(pendingRestore.parts);
+      else if (pendingRestore.kind === "json") await backup.importData(pendingRestore.file);
+      else await backup.recover();
       showToast("已恢复备份，正在刷新");
       window.setTimeout(() => window.location.reload(), 800);
     } catch (error) {
       showToast(error.message, { tone: "error" });
-    }
-  };
-
-  const recoverLast = async () => {
-    const backup = backupModule();
-    if (!backup?.recover) { showToast("备份模块未加载，请重新加载扩展", { tone: "error" }); return; }
-    try {
-      await backup.recover();
-      showToast("已回到恢复前的数据");
-      window.setTimeout(() => window.location.reload(), 800);
-    } catch (error) {
-      showToast(error.message, { tone: "error" });
+    } finally {
+      setBackupBusy(false);
+      setPendingRestore(null);
     }
   };
 
   const roleOptions = useMemo(() => {
-    const options = [{ value: "", label: "未选择" }];
-    for (const item of connections) options.push({ value: item.id, label: item.name });
-    return options;
+    return connections.map(item => ({ value: item.id, label: item.name }));
   }, [connections]);
+  function subscriptionProvider(draft) {
+  const auth = draft?.config?.pdfAiAuth;
+  if (auth === "grok" || auth === "chatgpt") return auth;
+  const hint = `${draft?.name || ""} ${draft?.config?.openaiModel || ""} ${draft?.config?.pdfAiModel || ""} ${draft?.config?.pdfAiOAuthModel || ""}`.toLowerCase();
+  return hint.includes("grok") ? "grok" : "chatgpt";
+}
+
   const isSubscriptionDraft = Boolean(draft && (draft.kind === "subscription"
     || draft.config.pdfAiAuth === "chatgpt" || draft.config.pdfAiAuth === "grok"));
-  const draftModel = isSubscriptionDraft
-    ? draft.config.pdfAiOAuthModel || draft.config.translationOAuthModel || draft.config.pdfAiModel || draft.config.openaiModel || ""
-    : draft?.config?.openaiModel || "";
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b border-border bg-background px-3 py-2">
+    <div className="settings-page">
+      <div className="settings-bar">
         <button type="button" className="btn btn-ghost btn-icon" onClick={onClose} aria-label="返回">
           <Icon name="chevron" size={15} className="rotate-180" />
         </button>
-        <h1 className="flex-1 text-ui font-semibold text-foreground">设置</h1>
+        <h1>设置</h1>
         <Segmented
           value={section}
           onChange={setSection}
@@ -395,19 +460,21 @@ export default function SettingsPage({
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      <div className="settings-scroll">
         {section === "model" && view === "list" ? (
           <div className="animate-fade">
-            <div className="rounded-lg border border-border bg-background p-3">
+            <div className="sheet sheet-pad">
               <p className="section-title">连接用途</p>
-              <div className="mt-2 grid grid-cols-2 gap-2">
+              <div className="mt-2 grid gap-2">
                 <Field label="翻译使用">
                   <select className="field" value={roles.translation || ""} onChange={(event) => updateRole("translation", event.target.value)}>
+                    <option value="">内置翻译</option>
                     {roleOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </select>
                 </Field>
                 <Field label="AI 使用">
                   <select className="field" value={roles.ai || ""} onChange={(event) => updateRole("ai", event.target.value)}>
+                    <option value="">关闭 PDF AI</option>
                     {roleOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                   </select>
                 </Field>
@@ -417,30 +484,30 @@ export default function SettingsPage({
               ) : null}
             </div>
 
-            <div className="mt-3 overflow-hidden rounded-lg border border-border bg-background">
+            <div className="sheet stack-gap">
               <div className="flex items-center justify-between border-b border-border px-3 py-2">
                 <p className="section-title">已添加的连接</p>
-                <span className="text-[11px] text-muted-foreground">{connections.length} 条</span>
+                <span className="meta-count">{connections.length}</span>
               </div>
               {connections.length ? connections.map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  className="row-hover flex w-full items-center gap-2 border-b border-border px-3 py-2.5 text-left last:border-b-0"
+                  className="settings-row"
                   onClick={() => startEdit(item.id)}
                 >
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">
-                      <span className="truncate text-ui font-medium text-foreground">{item.name}</span>
+                      <span className="truncate text-[13px] font-medium text-foreground">{item.name}</span>
                       {item.kind === "subscription" ? <span className="chip">订阅</span> : null}
                       {roles.translation === item.id || roles.ai === item.id ? (
-                        <span className="chip border-primary/30 bg-primary-soft text-primary">
+                        <span className="chip">
                           {roles.translation === item.id && roles.ai === item.id ? "翻译 · AI" : roles.translation === item.id ? "翻译" : "AI"}
                         </span>
                       ) : null}
                     </span>
-                    <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-                      {profiles[item.id]?.config?.pdfAiOAuthModel || profiles[item.id]?.config?.translationOAuthModel || profiles[item.id]?.config?.pdfAiModel || profiles[item.id]?.config?.openaiModel || "未设置模型"}
+                    <span className="mono mt-0.5 block truncate text-[11px] text-muted-foreground">
+                      {connectionModelSummary(item, profiles[item.id]?.config, roles)}
                       {" · "}
                       {profiles[item.id]?.config?.apiProtocol === "anthropic" ? "Anthropic" : profiles[item.id]?.config?.apiProtocol === "responses" ? "Responses" : "OpenAI"}
                     </span>
@@ -454,51 +521,51 @@ export default function SettingsPage({
               )}
             </div>
 
-            <div className="mt-3">
+            <div className="stack-gap">
               <p className="section-title mb-2 px-1">添加连接</p>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="sheet">
                 {PRESETS.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
-                    className="btn justify-start px-2.5"
+                    className="preset-row"
                     onClick={() => startAdd(preset)}
                   >
-                    <Icon name={preset.id === "blank" ? "plus" : "key"} size={13} className="text-muted-foreground" />
-                    <span className="truncate">{preset.name}</span>
+                    <span>{preset.name}</span>
+                    <small>{preset.kind === "subscription" ? "订阅" : preset.protocol}</small>
                   </button>
                 ))}
+                <button type="button" className="preset-row" aria-label="从 CC Switch 导入" onClick={openCcSwitch}>
+                  <span>从 CC Switch 导入</span>
+                  <small aria-hidden="true">本机</small>
+                </button>
               </div>
-              <p className="mt-2 px-1 text-[11px] text-muted-foreground">
-                订阅登录（ChatGPT / Grok）沿用已有账号，添加时会自动读取本机凭据。
+              <p className="mt-2 px-1 text-[11px] leading-relaxed text-muted-foreground">
+                订阅登录沿用 ChatGPT / Grok 账号。自定义 API 的密钥只留在本机。
               </p>
-              <button type="button" className="btn mt-2 w-full justify-start px-2.5" onClick={openCcSwitch}>
-                <Icon name="stack" size={13} className="text-muted-foreground" />
-                <span className="truncate">从 CC Switch 导入</span>
-              </button>
             </div>
           </div>
         ) : null}
 
         {section === "model" && view === "detail" && draft ? (
           <div className="animate-fade">
-            <button type="button" className="btn btn-ghost mb-2 px-1 text-[11px]" onClick={() => setSectionView("list")}>
+            <button type="button" className="back-link" onClick={() => setSectionView("list")}>
               <Icon name="chevron" size={12} className="rotate-180" />
               连接列表
             </button>
 
-            <div className="rounded-lg border border-border bg-background p-3">
+            <div className="sheet sheet-pad form-stack">
               <Field label="名称">
                 <input className="field" value={draft.name} onChange={(event) => patchDraft({ name: event.target.value })} placeholder="例如：DeepSeek 翻译" />
               </Field>
               {!isSubscriptionDraft ? (
                 <>
-                  <div className="mt-3">
+                  <div>
                     <Field label="API 地址" hint="填到 /v1 即可，接口路径会按协议自动补全">
                       <input className="field" value={draft.config.openaiEndpoint} onChange={(event) => patchConfig({ openaiEndpoint: event.target.value })} placeholder="https://api.example.com/v1" />
                     </Field>
                   </div>
-                  <div className="mt-3">
+                  <div>
                     <Field label="接口协议">
                       <select
                         className="field"
@@ -515,7 +582,7 @@ export default function SettingsPage({
                       </select>
                     </Field>
                   </div>
-                  <div className="mt-3">
+                  <div>
                     <Field label="API Key" hint={draft.mode === "edit" && draft.hasApiKey ? "已保存在本机，留空则不变" : "只保存在本机，不会同步到云端"}>
                       <div className="flex gap-1.5">
                         <input
@@ -526,16 +593,16 @@ export default function SettingsPage({
                           placeholder={draft.mode === "edit" && draft.hasApiKey ? "••••••••" : "粘贴密钥"}
                           autoComplete="off"
                         />
-                        <button type="button" className="btn btn-icon shrink-0" onClick={() => setRevealKey((value) => !value)} title="显示或隐藏">
+                        <button type="button" className="btn btn-icon shrink-0" onClick={() => setRevealKey((value) => !value)} title="显示或隐藏" aria-label="显示或隐藏密钥">
                           <Icon name="key" size={14} />
                         </button>
                       </div>
                     </Field>
                   </div>
-                  <div className="mt-3">
-                    <Field label="模型" hint="可手动输入模型 ID，或从接口读取">
+                  <div>
+                    <Field label="翻译模型" hint="可手动输入模型 ID，或从接口读取">
                       <div className="flex gap-1.5">
-                        <input className="field" aria-label="模型" value={draft.config.openaiModel} onChange={(event) => patchConfig({ openaiModel: event.target.value })} placeholder="模型名称 / ID" />
+                        <input className="field font-mono" aria-label="模型" value={draft.config.openaiModel} onChange={(event) => patchConfig({ openaiModel: event.target.value })} placeholder="模型名称 / ID" />
                         <button type="button" className="btn shrink-0" onClick={loadModels} disabled={busy}>取列表</button>
                       </div>
                     </Field>
@@ -551,32 +618,46 @@ export default function SettingsPage({
                       </select>
                     ) : null}
                   </div>
+                  <Field label="PDF AI 模型" hint="留空时使用翻译模型">
+                    <input className="field font-mono" aria-label="PDF AI 模型" value={draft.config.pdfAiModel || ""} onChange={(event) => patchConfig({ pdfAiModel: event.target.value })} placeholder={draft.config.openaiModel || "模型名称 / ID"} />
+                  </Field>
                 </>
               ) : (
-                <div className="mt-3 rounded-lg border border-border bg-background p-3">
+                <div className="form-stack border-t border-border pt-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="section-title">订阅模型</p>
-                    <span className={`chip ${oauthStatus?.account ? "chip-brand" : ""}`}>{oauthStatus?.account ? "已登录" : "登录状态未知"}</span>
+                    <div className="flex items-center gap-1.5">
+                      <button type="button" className="btn shrink-0" onClick={loadModels} disabled={busy}>取列表</button>
+                      <span className="chip">{oauthStatus?.account ? "已登录" : "登录状态未知"}</span>
+                    </div>
                   </div>
-                  <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">翻译和 PDF AI 可以分别选模型。修改后保存，按上方“翻译使用 / AI 使用”的连接角色生效。</p>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">翻译和 PDF AI 可以分别选模型。ChatGPT 订阅不能用 gpt-5 这类旧模型名，先点「取列表」，再保存。</p>
                   <div className="mt-2 flex gap-1.5">
-                    <button type="button" className="btn btn-primary flex-1" onClick={loginOauth} disabled={busy}>登录 {draft.config.pdfAiAuth === "grok" ? "Grok" : "ChatGPT"}</button>
+                    <button type="button" className="btn btn-primary flex-1" onClick={loginOauth} disabled={busy}>登录 {subscriptionProvider(draft) === "grok" ? "Grok" : "ChatGPT"}</button>
                     <button type="button" className="btn" onClick={checkOauth} disabled={busy}>刷新状态</button>
                   </div>
-                  {oauthStatus?.userCode ? <p className="mt-2 rounded-md bg-accent px-2 py-1.5 text-[11px] text-foreground">授权代码：<strong className="font-mono">{oauthStatus.userCode}</strong></p> : null}
-                  <div className="mt-3">
-                    <Field label="翻译模型">
-                      <input className="field" aria-label="翻译模型" value={draft.config.translationOAuthModel || draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || ""} onChange={(event) => patchConfig({ translationOAuthModel: event.target.value })} placeholder={draft.config.pdfAiAuth === "grok" ? "grok-4.7" : "模型名称 / ID"} />
-                    </Field>
-                  </div>
-                  <div className="mt-3">
-                    <Field label="AI 模型">
-                      <input className="field" aria-label="AI 模型" value={draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || draft.config.openaiModel || ""} onChange={(event) => patchConfig({ pdfAiOAuthModel: event.target.value, pdfAiModel: event.target.value })} placeholder={draft.config.pdfAiAuth === "grok" ? "grok-4.7" : "模型名称 / ID"} />
-                    </Field>
-                  </div>
+                  {oauthStatus?.userCode ? <p className="auth-code">授权代码 {oauthStatus.userCode}</p> : null}
+                  <Field label="翻译模型" hint="留空时使用 AI 模型">
+                    <input className="field font-mono" aria-label="翻译模型" value={draft.config.translationOAuthModel || ""} onChange={(event) => patchConfig({ translationOAuthModel: event.target.value })} placeholder={draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || "选择或输入模型"} />
+                  </Field>
+                  {models.length ? (
+                    <select className="field" aria-label="从列表选择翻译模型" value="" onChange={(event) => { if (event.target.value) patchConfig({ translationOAuthModel: event.target.value }); }}>
+                      <option value="">翻译模型：从列表选择（{models.length}）</option>
+                      {models.map((model) => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  ) : null}
+                  <Field label="AI 模型">
+                    <input className="field font-mono" aria-label="AI 模型" value={draft.config.pdfAiOAuthModel || draft.config.pdfAiModel || ""} onChange={(event) => patchConfig({ pdfAiOAuthModel: event.target.value, pdfAiModel: event.target.value })} placeholder={draft.config.pdfAiAuth === "grok" ? "grok-4.7" : "先取列表，例如 gpt-6.1-sol"} />
+                  </Field>
+                  {models.length ? (
+                    <select className="field" aria-label="从列表选择 AI 模型" value="" onChange={(event) => { if (event.target.value) patchConfig({ pdfAiOAuthModel: event.target.value, pdfAiModel: event.target.value }); }}>
+                      <option value="">AI 模型：从列表选择（{models.length}）</option>
+                      {models.map((model) => <option key={`ai-${model}`} value={model}>{model}</option>)}
+                    </select>
+                  ) : null}
                 </div>
               )}
-              <div className="mt-3">
+              <div>
                 <Field label="推理强度" hint="订阅模型和推理模型才需要；普通翻译模型保持默认">
                   <select className="field" value={draft.config.reasoningEffort || ""} onChange={(event) => patchConfig({ reasoningEffort: event.target.value })}>
                     {EFFORTS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
@@ -585,13 +666,14 @@ export default function SettingsPage({
               </div>
 
               <div className="mt-4 flex items-center gap-2 border-t border-border pt-3">
-                <button type="button" className="btn" onClick={test} disabled={busy}>测试</button>
+                <button type="button" className="btn" onClick={() => test("translation")} disabled={busy}>测试翻译</button>
+                <button type="button" className="btn" onClick={() => test("ai")} disabled={busy}>测试 PDF AI</button>
                 <button type="button" className="btn btn-primary ml-auto" onClick={save} disabled={busy}>
                   {busy ? "处理中" : draft.mode === "new" ? "添加并启用" : "保存"}
                 </button>
               </div>
               {draft.mode === "edit" ? (
-                <button type="button" className="mt-2 w-full text-left text-[11px] text-destructive" onClick={() => remove(draft.id)}>
+                <button type="button" className="link-danger" onClick={() => remove(draft.id)}>
                   删除这条连接（密钥保留在本机）
                 </button>
               ) : null}
@@ -600,8 +682,8 @@ export default function SettingsPage({
         ) : null}
 
         {section === "prefs" ? (
-          <div className="space-y-3 animate-fade">
-            <div className="rounded-lg border border-border bg-background p-3">
+          <div className="form-stack animate-fade">
+            <div className="sheet sheet-pad">
               <Field label="翻译成" hint="划词、快捷键和 PDF 对照翻译都按这个设置">
                 <select
                   className="field"
@@ -625,12 +707,12 @@ export default function SettingsPage({
               </Field>
             </div>
 
-            <div className="overflow-hidden rounded-lg border border-border bg-background">
+            <div className="sheet">
               {[
                 { key: "selectionBubbleEnabled", title: "划词气泡", hint: "选中文字后显示翻译气泡" },
                 { key: "enhancedPdfEnabled", title: "增强 PDF", hint: "在 PDF 页面上启用划词与批注" }
               ].map((item) => (
-                <label key={item.key} className="flex cursor-pointer items-center gap-3 border-b border-border px-3 py-2.5 last:border-b-0">
+                <label key={item.key} className="pref-row">
                   <span className="min-w-0 flex-1">
                     <span className="block text-ui text-foreground">{item.title}</span>
                     <span className="block text-[11px] text-muted-foreground">{item.hint}</span>
@@ -675,39 +757,42 @@ export default function SettingsPage({
         ) : null}
 
         {section === "data" ? (
-          <div className="space-y-3 animate-fade">
-            <div className="rounded-lg border border-border bg-background p-3">
+          <div className="form-stack animate-fade">
+            <div className="sheet sheet-pad">
               <p className="section-title">本地数据</p>
-              <div className="mt-2 grid grid-cols-2 gap-2">
+              <div className="stat-grid">
                 {[
                   { label: "词条", value: stats?.words ?? words.length },
                   { label: "文献", value: stats?.papers ?? papers.length },
                   { label: "批注", value: stats?.annotations ?? "—" },
                   { label: "AI 会话", value: stats?.conversations ?? "—" }
                 ].map((item) => (
-                  <div key={item.label} className="rounded-[9px] bg-accent px-2.5 py-2">
-                    <p className="text-[11px] text-muted-foreground">{item.label}</p>
-                    <p className="text-ui-lg font-semibold tabular-nums text-foreground">{item.value}</p>
+                  <div key={item.label} className="stat">
+                    <span>{item.label}</span>
+                    <strong>{item.value}</strong>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="rounded-lg border border-border bg-background p-3">
+            <div className="sheet sheet-pad">
               <p className="section-title">备份与恢复</p>
               <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                备份包含词库、文献、PDF 原件、索引、批注和会话，不包含 API Key 与登录凭据。
+                轻量备份保存词库、文献列表、进度、批注和会话。完整备份还保存 PDF 文件与索引。密钥和登录凭据留在本机。
               </p>
-              <button type="button" className="btn btn-primary mt-3 w-full" onClick={startBackup}>
-                生成完整备份
-              </button>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button type="button" className="btn" onClick={() => startBackup(true)} disabled={backupBusy}>轻量备份</button>
+                <button type="button" className="btn btn-primary" onClick={() => startBackup(false)} disabled={backupBusy}>完整备份</button>
+              </div>
+              {backupProgress ? <p className="mt-2 text-ui-sm" role="status">{backupProgress}</p> : null}
               <div className="mt-2 grid grid-cols-2 gap-2">
-                <button type="button" className="btn" onClick={() => restoreRef.current?.click()}>
-                  恢复备份
+                <button type="button" className="btn" onClick={() => restoreRef.current?.click()} disabled={backupBusy}>
+                  恢复 JSON
                 </button>
-                <button type="button" className="btn" onClick={recoverLast}>
-                  恢复上次数据
+                <button type="button" className="btn" onClick={() => folderRestoreRef.current?.click()} disabled={backupBusy}>
+                  恢复文件夹
                 </button>
+                <button type="button" className="btn" onClick={() => setPendingRestore({ kind: "recover" })} disabled={backupBusy}>恢复上次数据</button>
               </div>
               <input
                 ref={restoreRef}
@@ -716,10 +801,20 @@ export default function SettingsPage({
                 hidden
                 onChange={handleRestore}
               />
+              <input ref={folderRestoreRef} type="file" webkitdirectory="" hidden onChange={handleFolderRestore} />
               <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
                 恢复前请关闭其它 LexiLoop 页面，避免同时写入。
               </p>
             </div>
+            <Modal open={Boolean(pendingRestore)} title="恢复备份" onClose={() => { if (!backupBusy) setPendingRestore(null); }}
+              footer={<>
+                <button type="button" className="btn" disabled={backupBusy} onClick={() => setPendingRestore(null)}>取消</button>
+                <button type="button" className="btn btn-danger" disabled={backupBusy} onClick={confirmRestore}>{backupBusy ? "正在恢复" : "确认恢复"}</button>
+              </>}>
+              <p className="text-ui leading-relaxed">{pendingRestore?.kind === "recover"
+                ? "恢复到上次导入前的快照会替换之后新增的数据。"
+                : "备份数据会替换相应的本地数据。导入前会保存当前数据的恢复快照。"}</p>
+            </Modal>
           </div>
         ) : null}
       </div>
@@ -755,14 +850,14 @@ export default function SettingsPage({
         ) : !ccSwitch.items.length ? (
           <p className="py-3 text-ui-sm text-muted-foreground">CC Switch 里没有可导入的 API 供应商。</p>
         ) : (
-          <div className="overflow-hidden rounded-lg border border-border">
+          <div className="sheet">
             {ccSwitch.items.map((item) => {
               const key = ccSwitchKey(item);
               const disabled = Boolean(item.skip);
               return (
                 <label
                   key={key}
-                  className={`flex items-start gap-2 border-b border-border px-3 py-2 last:border-b-0 ${disabled ? "opacity-60" : "row-hover cursor-pointer"}`}
+                  className={`pref-row items-start ${disabled ? "opacity-60" : "cursor-pointer"}`}
                 >
                   <input
                     type="checkbox"
@@ -780,7 +875,7 @@ export default function SettingsPage({
                         </span>
                       ) : null}
                     </span>
-                    <span className="mt-0.5 block break-all text-[11px] leading-relaxed text-muted-foreground">
+                    <span className="mono mt-0.5 block break-all text-[11px] leading-relaxed text-muted-foreground">
                       {disabled
                         ? item.skip
                         : [item.endpoint, item.maskedKey, item.model].filter(Boolean).join(" · ")}

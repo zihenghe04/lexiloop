@@ -4,9 +4,10 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import SettingsPage from "../pages/SettingsPage.jsx";
 
-const { preview, saveConnection } = vi.hoisted(() => ({
+const { preview, saveConnection, testProvider } = vi.hoisted(() => ({
   preview: vi.fn(),
-  saveConnection: vi.fn(async () => ({}))
+  saveConnection: vi.fn(async () => ({})),
+  testProvider: vi.fn(async () => ({}))
 }));
 
 vi.mock("../lib/bridge.js", () => ({
@@ -15,7 +16,7 @@ vi.mock("../lib/bridge.js", () => ({
   assignRoles: vi.fn(async () => ({})),
   removeConnection: vi.fn(async () => ({})),
   listModels: vi.fn(async () => ({ models: [] })),
-  testProvider: vi.fn(async () => ({})),
+  testProvider,
   oauthAccount: vi.fn(async () => ({})),
   backupModule: () => null
 }));
@@ -62,6 +63,7 @@ function renderSettings(overrides = {}) {
 beforeEach(() => {
   preview.mockReset();
   saveConnection.mockClear();
+  testProvider.mockClear();
   globalThis.LexiLoopCcSwitch = {
     fromRows: (rows) => rows.map((row) => row.candidate)
   };
@@ -69,6 +71,30 @@ beforeEach(() => {
 
 afterEach(() => {
   delete globalThis.LexiLoopCcSwitch;
+});
+
+it("tests PDF AI with the current draft and keeps its result separate from translation", async () => {
+  const user = userEvent.setup();
+  const showToast = vi.fn();
+  const config = { providerProfile: "c_test1234", apiProtocol: "openai", openaiModel: "translate-model", pdfAiModel: "reader-model" };
+  renderSettings({
+    showToast,
+    translation: {
+      connections: [{ id: config.providerProfile, name: "Example API", kind: "api" }],
+      roles: { translation: config.providerProfile, ai: config.providerProfile },
+      profiles: { [config.providerProfile]: { name: "Example API", kind: "api", config } }
+    }
+  });
+  await user.click(screen.getByRole("button", { name: /Example API/ }));
+  const field = screen.getByRole("textbox", { name: "PDF AI 模型" });
+  await user.clear(field);
+  await user.type(field, "updated-ai-model");
+  await user.click(screen.getByRole("button", { name: "测试 PDF AI" }));
+  expect(testProvider).toHaveBeenCalledWith(expect.objectContaining({ pdfAiModel: "updated-ai-model" }), undefined, "ai");
+  await user.click(screen.getByRole("button", { name: "测试翻译" }));
+  expect(testProvider).toHaveBeenLastCalledWith(expect.objectContaining({ openaiModel: "translate-model" }), undefined, "translation");
+  expect(showToast).toHaveBeenCalledWith("PDF AI测试通过");
+  expect(showToast).toHaveBeenCalledWith("翻译测试通过");
 });
 
 describe("从 CC Switch 导入连接", () => {

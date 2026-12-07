@@ -3,6 +3,17 @@ const assert = require("node:assert/strict");
 
 const library = require("../pdf-library.js");
 
+test("local naming uses the filename in place of embedded metadata and preserves manual titles", () => {
+  assert.equal(library.localPdfTitle("算法导论 讲义.pdf", "", "Microsoft PowerPoint - Slide1"), "算法导论 讲义");
+  assert.equal(library.localPdfTitle("算法导论 讲义.pdf", "Presentation 1", "Presentation 1"), "算法导论 讲义");
+  const old = library.normalizePaper({ id: "local", sourceType: "local", fileName: "算法导论 讲义.pdf", title: "Microsoft PowerPoint - Slide1" });
+  assert.equal(old.title, "算法导论 讲义");
+  const { paper } = library.patchPaper([old], old.id, { title: "PPT-2026" });
+  assert.equal(paper.title, "PPT-2026");
+  assert.equal(paper.fileName, "算法导论 讲义.pdf");
+  assert.equal(library.localPdfTitle(paper.fileName, paper.title, paper.title, paper.titleEdited), "PPT-2026");
+});
+
 test("preserves a library over 1000 papers and long user notes", () => {
   const papers = Array.from({ length: 1005 }, (_, index) => ({ id: `paper-${index}`, title: `Paper ${index}` }));
   papers[0].note = '笔记'.repeat(4000);

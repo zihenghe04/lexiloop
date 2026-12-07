@@ -107,6 +107,17 @@ test('model list keeps text models and drops image or video models', () => {
   assert.deepEqual(models[1].efforts, ['low', 'medium', 'high']);
 });
 
+test('Codex HTTP 400 names an unsupported model instead of a generic failure', () => {
+  const body = JSON.stringify({
+    detail: "The 'gpt-5' model is not supported when using Codex with a ChatGPT account.",
+    error: { type: 'invalid_request_error', code: 'model_not_found', message: "The 'gpt-5' model is not supported when using Codex with a ChatGPT account." }
+  });
+  const message = xai.formatUpstreamError('ChatGPT/Codex', 400, body);
+  assert.match(message, /取列表/);
+  assert.match(message, /gpt-5/);
+  assert.doesNotMatch(message, /额度/);
+});
+
 test('Responses body omits store and does not carry refresh credentials', () => {
   const body = xai.buildResponsesBody({
     model: 'grok-4.7', context: 'page 2', question: 'What?',

@@ -204,7 +204,28 @@ const __previewChrome = {
   runtime: {
     getURL(path) { return new URL(`../${path}`, location.href).href; },
     onMessage: { addListener(listener) { runtimeListeners.push(listener); } },
+    connect({ name }) {
+      if (name !== "lexiloop-pdf-ai-stream") throw new Error("Unknown preview port");
+      let onMessage, onDisconnect;
+      let closed = false;
+      return {
+        onMessage: { addListener(listener) { onMessage = listener; } },
+        onDisconnect: { addListener(listener) { onDisconnect = listener; } },
+        disconnect() { closed = true; onDisconnect?.(); },
+        async postMessage(message) {
+          const reply = await __previewChrome.runtime.sendMessage({ ...message, type: "ASK_PDF_AI" });
+          if (!closed && reply.answer) onMessage?.({ type: "chunk", text: reply.answer });
+          if (!closed) onMessage?.({ ...reply, type: "done" });
+        }
+      };
+    },
     async sendMessage(message) {
+      if (message.type === "PDF_AI_HISTORY_CHANGE") {
+        window.__lexiloopPreview.aiHistory = LexiLoopPdfAiHistory.applyChange(
+          window.__lexiloopPreview.aiHistory, message.key, message.change
+        );
+        return { ok: true };
+      }
       if (message.type === "PDF_LIBRARY_GET") {
         return { ok: true, papers: structuredClone(window.__lexiloopPreview.pdfLibrary) };
       }
@@ -287,7 +308,8 @@ const __previewChrome = {
         document.documentElement.dataset.previewAiRequests = String(window.__lexiloopPreview.aiRequests.length);
         return {
           ok: true,
-          answer: message.imageDataUrl
+          ...(message.generateImage ? { images: ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZQAAAAASUVORK5CYII="] } : {}),
+          answer: message.generateImage ? "这是一张由预览接口返回的示例图。" : message.imageDataUrl
             ? "### 截图解释\n\n截图中的乘积是 \\(\\prod_{n=1}^N x_n\\)，它表示从 1 到 N 的连续相乘。"
             : "### 核心内容\n\n- 可选择文本\n- 页面导航\n- 阅读上下文\n\n关系式：\\[y = \\sum_{n=1}^{N} x_n\\]",
           service: "OpenAI 兼容 · preview-model",

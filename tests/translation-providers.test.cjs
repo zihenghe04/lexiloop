@@ -317,6 +317,43 @@ test('Grok subscription is stored separately and routes PDF AI with provider gro
   assert.equal(captured.input.model, 'grok-4.7');
 });
 
+test('editing the active subscription keeps its new models after reload and for both request roles', async () => {
+  const id = 'c_subscription';
+  const original = loadProviders();
+  await original.api.saveSettings(customConfig({
+    providerProfile: id,
+    pdfAiAuth: 'grok',
+    pdfAiOAuthModel: 'old-ai-model',
+    translationOAuthModel: 'old-translation-model'
+  }), { connection: { name: 'Grok', kind: 'subscription' } });
+  const other = 'c_otherapi';
+  await original.api.saveSettings(customConfig({ providerProfile: other }), {
+    activate: false, apiKey: 'test-key', connection: { name: 'API', kind: 'api' }
+  });
+  await original.api.assignRoles({ translation: id, ai: id });
+
+  const { profiles } = await original.api.getPublicSettings();
+  await original.api.saveSettings({
+    ...profiles[id].config, pdfAiOAuthModel: 'new-ai-model', translationOAuthModel: 'new-translation-model'
+  }, { activate: false, connection: { name: 'Grok', kind: 'subscription' } });
+  const used = [];
+  const reloaded = loadProviders({
+    state: original.state,
+    oauth: { async request(_action, input) {
+      used.push(input.model);
+      return { answer: 'OK', model: input.model };
+    } }
+  });
+  const settings = await reloaded.api.getPublicSettings();
+  assert.equal(settings.profiles[id].config.pdfAiOAuthModel, 'new-ai-model');
+  assert.equal(settings.profiles[id].config.translationOAuthModel, 'new-translation-model');
+  assert.equal(settings.profiles[other].hasApiKey, true);
+  assert.equal(settings.config.providerProfile, id);
+  await reloaded.api.askPdfQuestionStream({ question: 'Explain' });
+  await reloaded.api.textTranslate('Translate this.', 'zh-CN');
+  assert.deepEqual(used, ['new-ai-model', 'new-translation-model']);
+});
+
 test("OAuth PDF AI bypasses API keys and routes normalized context through the native bridge", async () => {
   let captured;
   const { api, calls } = loadProviders({ oauth: { async request(action, input, emit) {
@@ -457,6 +494,83 @@ test("streams OpenAI-compatible PDF AI deltas as they arrive", async () => {
   assert.equal(JSON.parse(calls[0].request.body).max_tokens, undefined);
 });
 
+test("PDF AI attaches an image through Responses without enabling image generation", async () => {
+  const { api, calls } = loadProviders({ fetch: async () => jsonResponse({ output_text: "看到了" }) });
+  const imageDataUrl = "data:image/png;base64,AAAA";
+  await api.askPdfQuestion({ question: "请解释这张图片", imageDataUrl }, {
+    settings: { config: customConfig({ apiProtocol: "responses" }), secrets: { openaiApiKey: "key" } }
+  });
+  const body = JSON.parse(calls[0].request.body);
+  assert.deepEqual(body.input.at(-1).content[1], { type: "input_image", image_url: imageDataUrl });
+  assert.equal(body.tools, undefined);
+});
+
+test("Responses PDF AI handles an image-only result and deduplicates final streamed images", async () => {
+  const item = { type: "image_generation_call", status: "completed", result: "iVBORw0KGgo=" };
+  const response = { output: [item], status: "completed" };
+  for (const stream of [false, true, "json", "json-body"]) {
+    const mockResponse = stream === true ? streamResponse([
+      'data: {"type":"response.image_generation_call.partial_image","partial_image_b64":"AAAA"}\n\n',
+      `data: ${JSON.stringify({ type: "response.output_item.done", item })}\n\n`,
+      `data: ${JSON.stringify({ type: "response.completed", response })}\n\n`
+    ]) : stream === "json-body" ? streamResponse([JSON.stringify(response)]) : jsonResponse(response);
+    const { api, calls } = loadProviders({ fetch: async () => mockResponse });
+    const result = await api.askPdfQuestionStream({ question: "给我画一张图", generateImage: true }, {
+      settings: { config: customConfig({ apiProtocol: "responses", pdfAiStreaming: Boolean(stream) }), secrets: { openaiApiKey: "key" } }
+    });
+    assert.equal(result.answer, "");
+    assert.deepEqual(Array.from(result.images), ["data:image/png;base64,iVBORw0KGgo="]);
+    const body = JSON.parse(calls[0].request.body);
+    assert.deepEqual(body.tools, [{ type: "image_generation" }]);
+    assert.equal(body.temperature, undefined);
+  }
+});
+
+test("generation does not silently switch protocols or retry potentially billable requests", async () => {
+  const { api, calls } = loadProviders({ fetch: async () => jsonResponse({}, 504) });
+  for (const config of [customConfig(), customConfig({ apiProtocol: "responses", pdfAiAuth: "grok" })]) {
+    await assert.rejects(api.askPdfQuestionStream({ question: "画一张图", generateImage: true }, {
+      settings: { config, secrets: { openaiApiKey: "key" } }
+    }), /生成图片需要/);
+  }
+  assert.equal(calls.length, 0);
+  await assert.rejects(api.askPdfQuestion({ question: "画一张图", generateImage: true }, {
+    settings: { config: customConfig({ apiProtocol: "responses" }), secrets: { openaiApiKey: "key" } }
+  }), /未自动重试/);
+  assert.equal(calls.length, 1);
+});
+
+test("ChatGPT subscription image generation goes via the native host, without an API key or fallback", async () => {
+  const native = [];
+  const { api, calls } = loadProviders({ oauth: { request(action, input) {
+    native.push({ action, input });
+    return { answer: "", images: ["data:image/png;base64,AAAA"] };
+  } } });
+  const config = customConfig({ pdfAiAuth: "chatgpt", pdfAiOAuthModel: "subscription-model" });
+  const settings = { config, secrets: {} };
+  const input = { question: "画一个卷积图", context: "[p. 18] Convolution", history: [{ role: "user", content: "unrelated" }], generateImage: true };
+  await api.askPdfQuestionStream(input, { settings });
+  await api.askPdfQuestion(input, { settings });
+  await api.askPdfQuestion({ question: "什么是卷积？" }, { settings });
+  assert.deepEqual(native.map(item => item.action), ["generate-image", "generate-image", "ask"]);
+  assert.equal(native[0].input.model, "subscription-model");
+  assert.equal(native[0].input.context, input.context);
+  assert.equal(native[0].input.history, undefined);
+  assert.equal(calls.length, 0);
+});
+
+test("compatible chat image responses accept safe images, not arbitrary schemes or inline SVG", async () => {
+  const { api } = loadProviders({ fetch: async () => jsonResponse({ choices: [{ message: { content: "配图", images: [
+    ...["javascript:alert(1)", "data:image/svg+xml;base64,AAAA", "https://user:pass@example.com/image.png",
+      "https://example.org/image.png", "data:image/webp;base64,AAAA"].map(url => ({ type: "image_url", image_url: { url } }))
+  ] } }] }) });
+  const result = await api.askPdfQuestion({ question: "请说明" }, {
+    settings: { config: customConfig(), secrets: { openaiApiKey: "key" } }
+  });
+  assert.equal(result.answer, "配图");
+  assert.deepEqual(Array.from(result.images), ["https://example.org/image.png", "data:image/webp;base64,AAAA"]);
+});
+
 test("PDF AI connection test follows streaming setting and does not duplicate completion text", async () => {
   const { api, calls } = loadProviders({
     fetch: async () => streamResponse([
@@ -483,6 +597,34 @@ test("reports server-side length stop without attributing it to a plugin quota",
   });
   await assert.rejects(api.testPdfAiProvider(customConfig(), "test-key"),
     (error) => error.category === "parse" && /finish_reason: length/.test(error.message));
+});
+
+test("PDF AI retains received text with distinct reasons for an output limit and a premature EOF", async () => {
+  const text = 'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n';
+  const ended = 'data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n';
+  for (const [lines, reason] of [[[text, ended], /输出上限/], [[text], /提前结束/]]) {
+    const { api } = loadProviders({ fetch: async () => streamResponse(lines) });
+    const output = await api.askPdfQuestionStream({ question: "Explain" }, {
+      settings: { config: customConfig(), secrets: { openaiApiKey: "test-key" } }
+    });
+    assert.equal(output.answer, "Partial");
+    assert.match(output.incompleteReason, reason);
+  }
+});
+
+test("disabling an assigned role survives another read or edit", async () => {
+  const { api } = loadProviders();
+  const config = customConfig({ providerProfile: 'c_example1' });
+  const saved = await api.saveSettings(config, { apiKey: 'key' });
+  assert.equal(saved.roles.ai, config.providerProfile);
+  await api.assignRoles({ ai: "" });
+  await api.assignRoles({ translation: "" });
+  await api.saveSettings(config, { activate: false });
+  const disabled = await api.getPublicSettings();
+  assert.equal(disabled.roles.translation, "");
+  assert.equal(disabled.roles.ai, "");
+  assert.equal((await api.getRoleSettings("translation")).config.textProvider, "automatic");
+  await assert.rejects(api.getRoleSettings("ai"), /未选择模型连接/);
 });
 
 test("falls back to a complete JSON answer when a compatible endpoint ignores streaming", async () => {
@@ -513,10 +655,11 @@ test("uses the configured response path for a streamed request that falls back t
   assert.equal(result.answer, "自定义路径答案");
 });
 
-test("does not retry a stream after partial output", async () => {
+test("preserves partial output and does not retry a stalled stream", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let requests = 0;
   const { api } = loadProviders({
-    fetch: async () => {
+    fetch: async (_url, { signal }) => {
       requests += 1;
       let step = 0;
       return {
@@ -527,7 +670,9 @@ test("does not retry a stream after partial output", async () => {
             return {
               async read() {
                 if (step++ === 0) return { done: false, value: Buffer.from(`data: {"choices":[{"delta":{"content":"已输出"}}]}\n\n`) };
-                throw Object.assign(new Error("aborted"), { name: "AbortError" });
+                t.mock.timers.tick(1000);
+                assert.equal(signal.aborted, true);
+                signal.throwIfAborted();
               }
             };
           }
@@ -539,12 +684,38 @@ test("does not retry a stream after partial output", async () => {
 
   await assert.rejects(
     api.askPdfQuestionStream({ question: "解释" }, {
-      settings: { config: customConfig(), secrets: { openaiApiKey: "sk-test" } }
+      settings: { config: customConfig({ pdfAiTimeoutMs: 1000 }), secrets: { openaiApiKey: "sk-test" } }
     }, (chunk) => chunks.push(chunk)),
-    (error) => error.category === "timeout"
+    (error) => error.category === "timeout" && error.details.timeoutSource === 'client-idle'
   );
   assert.deepEqual(chunks, ["已输出"]);
   assert.equal(requests, 1);
+});
+
+test('streams beyond the old total timeout, including gaps with only SSE activity', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { api, calls } = loadProviders({
+    fetch: async (_url, { signal }) => {
+      const lines = [
+        'data: {"choices":[{"delta":{"content":"开头"}}]}\n\n',
+        ': server heartbeat\n\n',
+        'data: {"choices":[{"delta":{"content":"结尾"}}]}\n\n',
+        'data: [DONE]\n\n'
+      ];
+      return { ok: true, body: { getReader: () => ({
+        async read() {
+          t.mock.timers.tick(750);
+          signal.throwIfAborted();
+          return lines.length ? { value: Buffer.from(lines.shift()), done: false } : { done: true };
+        }
+      }) } };
+    }
+  });
+  const result = await api.askPdfQuestionStream({ question: '总结' }, {
+    settings: { config: customConfig({ pdfAiTimeoutMs: 1000 }), secrets: { openaiApiKey: 'sk-test' } }
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(result.answer, '开头结尾');
 });
 
 test('user cancellation aborts the upstream request without retrying', async () => {

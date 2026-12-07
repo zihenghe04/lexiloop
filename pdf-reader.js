@@ -29,6 +29,7 @@ const vocabMeasureContext = document.createElement("canvas").getContext("2d");
 const loadedPdfFonts = new Map();
 let sourceUrl = "";
 let sourceTitle = "";
+let currentPdfFileName = "";
 let currentPdfFileSize = 0;
 let renderVersion = 0;
 let scrollFrame = 0;
@@ -89,16 +90,21 @@ let annotations = [];
 let pendingAnnotationSelection = null;
 let editingAnnotationId = "";
 let aiContextPages = [];
-let aiContextPromise = null;
 let aiConversation = [];
 let aiConversations = [];
 let activeAiConversationId = "";
 let aiRequestPending = false;
+let aiImageDraft = null;
+let aiImageDraftRevision = 0;
+let aiImagePreparing = false;
+const aiSessionImages = new Map();
 let aiHistoryWrite = Promise.resolve();
 let aiPanelResize = null;
 let preferredAiPanelWidth = LexiLoopPdfAiPanel.DEFAULT_WIDTH;
 let aiAutoFollow = true;
 let aiScrollStateFrame = 0;
+let aiCitationJump = 0;
+let aiCitationHighlightTimer;
 let pdfCaptureMode = false;
 let annotationColorFilter = "all";
 let zoomFitMode = false;
@@ -179,6 +185,27 @@ elements.aiPanelResizeHandle.addEventListener("pointercancel", finishAiPanelResi
 elements.aiPanelResizeHandle.addEventListener("dblclick", resetAiPanelWidth);
 elements.aiPanelResizeHandle.addEventListener("keydown", handleAiPanelResizeKey);
 elements.aiQuestionForm.addEventListener("submit", submitAiQuestion);
+elements.attachAiImageButton.addEventListener("click", () => elements.aiImageInput.click());
+elements.aiImageInput.addEventListener("change", () => {
+  const file = elements.aiImageInput.files[0];
+  elements.aiImageInput.value = "";
+  if (file) attachAiImage(file);
+});
+elements.removeAiImageButton.addEventListener("click", () => clearAiImageDraft());
+elements.generateAiImageButton.addEventListener("click", () => {
+  const enabled = elements.generateAiImageButton.getAttribute("aria-pressed") !== "true";
+  setAiImageGeneration(enabled);
+  elements.aiQuestionInput.focus();
+});
+elements.aiQuestionInput.addEventListener("paste", (event) => {
+  const clipboard = event.clipboardData;
+  const image = [...(clipboard?.files || [])].find(file => file.type.startsWith("image/"))
+    || [...(clipboard?.items || [])].find(item => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile();
+  if (image) {
+    event.preventDefault();
+    attachAiImage(image, "剪贴板图片");
+  }
+});
 elements.aiMessages.addEventListener("scroll", handleAiMessagesScroll, { passive: true });
 elements.aiQuestionInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
@@ -357,9 +384,11 @@ async function loadPdfFromLibrary(libraryId, options = {}) {
     const paper = LexiLoopPdfLibrary.findPaper(papers, { id: libraryId });
     if (!paper) throw new Error("文献记录不存在，可能已被删除");
     let source;
+    let fileName = paper.fileName;
     if (paper.sourceType === "local") {
       const blob = await LexiLoopPdfLibrary.getPdfBlob(paper.id);
       if (!blob) throw new Error("本地 PDF 文件不存在，请重新添加");
+      fileName = blob.name || fileName;
       source = new Uint8Array(await blob.arrayBuffer());
     } else {
       if (!paper.sourceUrl) throw new Error("这条文献没有可用的 PDF 网址");
@@ -368,6 +397,7 @@ async function loadPdfFromLibrary(libraryId, options = {}) {
     }
     await loadPdf(source, {
       title: paper.title,
+      fileName,
       url: paper.sourceUrl,
       requestedPage: options.requestedPage || paper.currentPage,
       libraryId: paper.id,
@@ -393,7 +423,7 @@ async function handleFile() {
     return;
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
-  await loadPdf(bytes, { title: file.name, url: "", fileSize: file.size });
+  await loadPdf(bytes, { title: file.name, fileName: file.name, url: "", fileSize: file.size });
 }
 
 async function handleUrl(event) {
@@ -439,8 +469,11 @@ async function loadPdf(source, metadata) {
     currentPage = Math.min(Math.max(1, requestedPage), pdfDocument.numPages);
     scale = 1;
     sourceUrl = metadata.url || "";
+    currentPdfFileName = metadata.fileName || "";
     currentPdfFileSize = Number(metadata.fileSize || metadata.libraryPaper?.fileSize) || 0;
-    sourceTitle = metadata.libraryPaper?.title || pdfEmbeddedMetadata.title || metadata.title || "PDF 文档";
+    sourceTitle = !sourceUrl && currentPdfFileName
+      ? LexiLoopPdfLibrary.localPdfTitle(currentPdfFileName, metadata.libraryPaper?.title, pdfEmbeddedMetadata.title, metadata.libraryPaper?.titleEdited)
+      : metadata.libraryPaper?.title || pdfEmbeddedMetadata.title || metadata.title || "PDF 文档";
     documentKey = pdfDocument.fingerprints?.[0] || `${sourceTitle}:${pdfDocument.numPages}`;
     pdfLibraryPaperId = metadata.libraryId || "";
     currentLibraryPaper = metadata.libraryPaper || null;
@@ -448,7 +481,11 @@ async function loadPdf(source, metadata) {
       const papers = await readPdfLibrary().catch(() => []);
       currentLibraryPaper = LexiLoopPdfLibrary.findPaper(papers, { fingerprint: documentKey, sourceUrl });
       pdfLibraryPaperId = currentLibraryPaper?.id || "";
-      if (currentLibraryPaper?.title) sourceTitle = currentLibraryPaper.title;
+      if (currentLibraryPaper?.title) {
+        sourceTitle = !sourceUrl && currentPdfFileName
+          ? LexiLoopPdfLibrary.localPdfTitle(currentPdfFileName, currentLibraryPaper.title, pdfEmbeddedMetadata.title, currentLibraryPaper.titleEdited)
+          : currentLibraryPaper.title;
+      }
     }
     document.documentElement.dataset.lexiloopDocumentKey = documentKey;
     annotations = await loadDocumentAnnotations(documentKey);
@@ -1651,11 +1688,12 @@ async function clearAiConversation() {
   if (aiRequestPending) return;
   const conversation = activeAiConversation();
   if (!conversation) return;
-  conversation.title = "新对话";
-  conversation.messages = [];
-  conversation.updatedAt = Date.now();
+  for (const message of conversation.messages) aiSessionImages.delete(message.id);
+  const replacement = newAiConversation();
+  aiConversations = aiConversations.map(item => item.id === conversation.id ? replacement : item);
+  activeAiConversationId = replacement.id;
   renderActiveAiConversation();
-  await persistAiConversation();
+  await persistAiConversation({ removeId: conversation.id });
 }
 
 function resetAiConversationState() {
@@ -1669,6 +1707,9 @@ function resetAiConversationState() {
   elements.aiMessageNodeRail.hidden = true;
   hideAiMessageNodePreview();
   elements.aiQuestionInput.value = "";
+  clearAiImageDraft();
+  setAiImageGeneration(false);
+  aiSessionImages.clear();
   renderAiConversationList();
   updateAiContextStatus();
 }
@@ -1679,23 +1720,27 @@ function createAiConversation() {
     return;
   }
   syncActiveAiConversation();
+  const conversation = newAiConversation();
+  aiConversations.unshift(conversation);
+  activeAiConversationId = conversation.id;
+  renderActiveAiConversation();
+  setAiConversationMenuOpen(false);
+  persistAiConversation();
+  requestAnimationFrame(() => elements.aiQuestionInput.focus());
+}
+
+function newAiConversation() {
   const now = Date.now();
-  const conversation = {
+  return {
     id: typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `conversation-${now}-${Math.random().toString(36).slice(2, 8)}`,
     title: "新对话",
     createdAt: now,
     updatedAt: now,
+    unsaved: true,
     messages: []
   };
-  aiConversations.unshift(conversation);
-  aiConversations.sort((a, b) => b.updatedAt - a.updatedAt);
-  activeAiConversationId = conversation.id;
-  renderActiveAiConversation();
-  setAiConversationMenuOpen(false);
-  persistAiConversation();
-  requestAnimationFrame(() => elements.aiQuestionInput.focus());
 }
 
 function switchAiConversation(conversationId) {
@@ -1718,17 +1763,13 @@ function deleteAiConversation(conversationId) {
     return;
   }
   syncActiveAiConversation();
+  for (const message of aiConversations.find(item => item.id === conversationId)?.messages || []) aiSessionImages.delete(message.id);
   aiConversations = aiConversations.filter((conversation) => conversation.id !== conversationId);
-  if (!aiConversations.length) {
-    activeAiConversationId = "";
-    createAiConversation();
-    return;
-  }
   if (activeAiConversationId === conversationId) {
-    activeAiConversationId = [...aiConversations].sort((a, b) => b.updatedAt - a.updatedAt)[0].id;
+    activeAiConversationId = [...aiConversations].sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id || "";
   }
   renderActiveAiConversation();
-  persistAiConversation();
+  persistAiConversation({ removeId: conversationId });
 }
 
 function activeAiConversation() {
@@ -1750,14 +1791,7 @@ function syncActiveAiConversation() {
 function renderActiveAiConversation() {
   let conversation = activeAiConversation();
   if (!conversation) {
-    const now = Date.now();
-    conversation = {
-      id: `conversation-${now}-${Math.random().toString(36).slice(2, 8)}`,
-      title: "新对话",
-      createdAt: now,
-      updatedAt: now,
-      messages: []
-    };
+    conversation = newAiConversation();
     aiConversations = [conversation];
     activeAiConversationId = conversation.id;
   }
@@ -1766,15 +1800,25 @@ function renderActiveAiConversation() {
   elements.aiConversationTitle.title = conversation.title;
   elements.aiEmptyState.hidden = !aiConversation.length;
   elements.aiMessages.replaceChildren(elements.aiEmptyState);
-  aiConversation.forEach((message) => {
-    appendAiMessage(message.role, message.content, {
+  let previousQuestion;
+  aiConversation.forEach((message, index) => {
+    const target = appendAiMessage(message.role, message.content, {
       attachment: message.attachment,
+      images: aiSessionImages.get(message.id),
+      hasImages: message.hasImages,
       meta: aiMessageMeta(message),
+      citations: message.citations,
       deferNodeNav: true
     });
+    if (message.role === "user") previousQuestion = message;
+    if (message.incomplete && index === aiConversation.length - 1 && previousQuestion) {
+      appendAiContinueAction(target.message, previousQuestion, message.content);
+    }
   });
   renderAiMessageNodes();
   elements.aiQuestionInput.value = "";
+  clearAiImageDraft();
+  setAiImageGeneration(false);
   updateAiContextStatus();
   renderAiConversationList();
 }
@@ -1832,10 +1876,95 @@ function aiConversationTime(value) {
 
 async function submitAiQuestion(event) {
   event.preventDefault();
-  const question = elements.aiQuestionInput.value.trim();
-  if (!question || aiRequestPending) return;
+  const image = aiImageDraft;
+  const generateImage = elements.generateAiImageButton.getAttribute("aria-pressed") === "true";
+  const instruction = elements.aiQuestionInput.value.trim();
+  if (aiRequestPending || aiImagePreparing || (!instruction && !image)) return;
+  if (!pdfDocument) { showToast("请先打开一份 PDF"); return; }
+  if (generateImage && !instruction) { showToast("请描述要生成的图片"); return; }
   elements.aiQuestionInput.value = "";
-  await askPdfAi(question);
+  clearAiImageDraft();
+  setAiImageGeneration(false);
+  await askPdfAi(instruction || "请解释这张图片。", {
+    imageDataUrl: image?.dataUrl,
+    imageName: image?.name,
+    attachment: image ? "image" : "",
+    generateImage
+  });
+}
+
+function renderAiImageDraft() {
+  elements.aiDraftImage.hidden = !aiImageDraft;
+  elements.aiDraftImageLabel.textContent = aiImageDraft?.name || "";
+  if (aiImageDraft) elements.aiDraftImagePreview.src = aiImageDraft.dataUrl;
+  else elements.aiDraftImagePreview.removeAttribute("src");
+  elements.sendAiQuestionButton.disabled = aiRequestPending || aiImagePreparing;
+  elements.attachAiImageButton.disabled = aiRequestPending;
+  elements.removeAiImageButton.disabled = aiRequestPending;
+  elements.generateAiImageButton.disabled = aiRequestPending;
+  elements.aiQuestionForm.setAttribute("aria-busy", String(aiImagePreparing));
+}
+
+function clearAiImageDraft() {
+  aiImageDraftRevision += 1;
+  aiImagePreparing = false;
+  aiImageDraft = null;
+  renderAiImageDraft();
+}
+
+function setAiImageGeneration(value) {
+  elements.generateAiImageButton.setAttribute("aria-pressed", String(value));
+}
+
+async function attachAiImage(file, name = file.name) {
+  if (aiRequestPending) return;
+  const revision = ++aiImageDraftRevision;
+  aiImagePreparing = true;
+  renderAiImageDraft();
+  try {
+    const dataUrl = await prepareAiImage(file);
+    if (revision === aiImageDraftRevision) aiImageDraft = { dataUrl, name: name || "图片" };
+  } catch (error) {
+    if (revision === aiImageDraftRevision) showToast(error.message || "无法读取这张图片");
+  } finally {
+    if (revision === aiImageDraftRevision) {
+      aiImagePreparing = false;
+      renderAiImageDraft();
+      elements.aiQuestionInput.focus();
+    }
+  }
+}
+
+async function prepareAiImage(file) {
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+    throw new Error("请选择或粘贴 PNG、JPEG 或 WebP 图片");
+  }
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); }
+  catch { throw new Error("无法读取这张图片，请确认图片文件完整"); }
+  const maxBytes = 3_500_000;
+  try {
+    let blob = file;
+    let factor = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+    if (factor < 1 || blob.size > maxBytes) {
+      const canvas = document.createElement("canvas");
+      do {
+        canvas.width = Math.max(1, Math.round(bitmap.width * factor));
+        canvas.height = Math.max(1, Math.round(bitmap.height * factor));
+        canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        blob = await new Promise(resolve => canvas.toBlob(resolve, "image/webp", .88));
+        if (!blob) throw new Error("无法处理这张图片");
+        factor *= .7;
+      } while (blob.size > maxBytes && (canvas.width > 1 || canvas.height > 1));
+      if (blob.size > maxBytes) throw new Error("图片处理后仍过大");
+    }
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("无法读取这张图片"));
+      reader.readAsDataURL(blob);
+    });
+  } finally { bitmap.close(); }
 }
 
 async function askPdfAi(question, options = {}) {
@@ -1845,22 +1974,31 @@ async function askPdfAi(question, options = {}) {
   setAiConversationMenuOpen(false);
   const pageNumber = Math.min(Math.max(1, Number(options.pageNumber || currentPage)), pdfDocument.numPages);
   const history = aiConversation.filter(message => !message.incomplete).slice(-8).map(({ role, content }) => ({ role, content }));
+  const originalQuestion = options.continuation?.question || normalizedQuestion;
+  if (options.continuation) {
+    history.push({ role: "assistant", content: options.continuation.content.slice(-5000) });
+  }
   const userRecord = {
+    id: crypto.randomUUID(),
     role: "user",
     content: normalizedQuestion,
+    pageNumber,
+    ...(options.continuation ? { originalQuestion } : {}),
     meta: `第 ${pageNumber} 页`,
-    attachment: options.imageDataUrl ? "screenshot" : "",
+    attachment: options.imageDataUrl ? (options.attachment === "image" ? "image" : "screenshot") : "",
     createdAt: Date.now()
   };
   aiConversation.push(userRecord);
-  persistAiConversation();
+  persistAiConversation({ messages: [userRecord] });
   appendAiMessage("user", normalizedQuestion, {
     imageDataUrl: options.imageDataUrl,
+    attachment: userRecord.attachment,
     meta: aiMessageMeta(userRecord)
   });
   const pendingMessage = appendAiMessage("assistant", "", { loading: true });
   const generation = documentGeneration;
   aiRequestPending = true;
+  renderAiImageDraft();
   aiAbortController = new AbortController();
   const requestController = aiAbortController;
   const requestSignal = requestController.signal;
@@ -1875,16 +2013,21 @@ async function askPdfAi(question, options = {}) {
   elements.newAiChatButton.disabled = true;
   elements.aiConversationMenuButton.disabled = true;
   let streamedAnswer = "";
+  let citations = [];
 
   try {
     updateAiContextStatus("正在检索相关片段");
     const contextResult = await buildAiQuestionContext(
-      normalizedQuestion,
+      originalQuestion,
       pageNumber,
-      Boolean(options.imageDataUrl)
+      userRecord.attachment === "screenshot",
+      requestSignal,
+      history
     );
     if (generation !== documentGeneration || !pdfDocument) return;
     if (requestSignal.aborted) throw new Error('已停止生成');
+    citations = contextResult.citations || [];
+    pendingMessage.citations = citations;
     updateAiContextStatus(
       contextResult.fragmentCount
         ? `已检索 ${contextResult.fragmentCount} 个片段 · 正在等待模型`
@@ -1892,10 +2035,13 @@ async function askPdfAi(question, options = {}) {
     );
     const response = await requestPdfAiStream({
       type: "ASK_PDF_AI",
-      question: normalizedQuestion,
+      question: options.continuation
+        ? `请从上一条未完成的回答接着写，避免重复已经回答的内容。原问题：${originalQuestion}`
+        : normalizedQuestion,
       context: contextResult.context,
       history,
       imageDataUrl: options.imageDataUrl || "",
+      generateImage: options.generateImage === true,
       title: sourceTitle
     }, (text) => {
       if (generation !== documentGeneration) return;
@@ -1909,26 +2055,36 @@ async function askPdfAi(question, options = {}) {
     }
     if (generation !== documentGeneration || !pdfDocument) return;
     const citedPages = contextResult.pageNumbers.map((page) => `p.${page}`).join("、");
+    const incompleteReason = response.incompleteReason || "";
+    const images = Array.isArray(response.images) ? response.images : [];
     const assistantRecord = {
+      id: crypto.randomUUID(),
       role: "assistant",
-      content: response.answer,
-      meta: citedPages ? `${response.service || "PDF AI"} · ${citedPages}` : (response.service || "PDF AI"),
+      content: response.answer || "图片见下方。",
+      hasImages: images.length > 0,
+      citations,
+      incomplete: Boolean(incompleteReason),
+      meta: incompleteReason || (citedPages ? `${response.service || "PDF AI"} · ${citedPages}` : (response.service || "PDF AI")),
       createdAt: Date.now()
     };
-    completeAiMessage(pendingMessage, response.answer, { meta: aiMessageMeta(assistantRecord) });
+    if (images.length) rememberAiAnswerImages(assistantRecord.id, images);
+    completeAiMessage(pendingMessage, assistantRecord.content, { meta: aiMessageMeta(assistantRecord), citations, images });
     aiConversation.push(assistantRecord);
-    persistAiConversation();
-    if (options.onAnswer) {
+    persistAiConversation({ messages: [userRecord, assistantRecord] });
+    if (incompleteReason) appendAiContinueAction(pendingMessage.message, userRecord, assistantRecord.content, options);
+    else if (options.generateImage && !images.length) showToast("当前接口未返回生成的图片");
+    if (options.onAnswer && !incompleteReason) {
       try { await options.onAnswer(response.answer); showToast('知识页整理稿已更新'); }
       catch (error) { showToast('回答已保留，知识页保存失败：' + error.message); }
     }
   } catch (error) {
     if (generation !== documentGeneration) return;
     if (streamedAnswer.trim()) {
-      const partial = { role: 'assistant', content: streamedAnswer, incomplete: true, meta: '回答中断 · 内容不完整', createdAt: Date.now() };
-      completeAiMessage(pendingMessage, streamedAnswer, { meta: partial.meta });
+      const partial = { id: crypto.randomUUID(), role: 'assistant', content: streamedAnswer, citations, incomplete: true, meta: error.message || '回答中断 · 内容不完整', createdAt: Date.now() };
+      completeAiMessage(pendingMessage, streamedAnswer, { meta: partial.meta, citations });
       aiConversation.push(partial);
-      persistAiConversation();
+      persistAiConversation({ messages: [userRecord, partial] });
+      appendAiContinueAction(pendingMessage.message, userRecord, streamedAnswer, options);
       showToast(error.message || '回答中断，已保留收到的内容');
     } else completeAiMessage(pendingMessage, error.message || "PDF AI 暂时不可用", {
       error: true,
@@ -1937,10 +2093,15 @@ async function askPdfAi(question, options = {}) {
     const recover = document.createElement('button');
     recover.type = 'button';
     recover.className = 'pdf-ai-message-action';
-    recover.textContent = options.imageDataUrl ? '恢复问题（需重新截图）' : '恢复问题';
+    recover.textContent = userRecord.attachment === "screenshot" ? '恢复问题（需重新截图）' : '恢复问题';
     recover.addEventListener('click', () => {
       if (elements.aiQuestionInput.value.trim()) { showToast('请先处理输入框中的草稿'); return; }
       elements.aiQuestionInput.value = normalizedQuestion;
+      if (userRecord.attachment === "image" && !aiImageDraft && !aiImagePreparing) {
+        aiImageDraft = { dataUrl: options.imageDataUrl, name: options.imageName || "图片" };
+        renderAiImageDraft();
+      }
+      if (options.generateImage) setAiImageGeneration(true);
       elements.aiQuestionInput.focus();
     });
     getAiMessageActions(pendingMessage.message).appendChild(recover);
@@ -1949,7 +2110,7 @@ async function askPdfAi(question, options = {}) {
     if (aiAbortController === requestController) aiAbortController = null;
     if (generation === documentGeneration) {
       aiRequestPending = false;
-      elements.sendAiQuestionButton.disabled = false;
+      renderAiImageDraft();
       elements.aiQuestionInput.disabled = false;
       elements.clearAiChatButton.disabled = false;
       elements.newAiChatButton.disabled = false;
@@ -1958,6 +2119,29 @@ async function askPdfAi(question, options = {}) {
       requestAnimationFrame(() => elements.aiQuestionInput.focus());
     }
   }
+}
+
+function appendAiContinueAction(message, question, partial, options = {}) {
+  const button = document.createElement("button");
+  const needsAttachment = question.attachment && !options.imageDataUrl;
+  button.type = "button";
+  button.className = "pdf-ai-message-action";
+  button.textContent = needsAttachment ? (question.attachment === "image" ? "重新附图后追问" : "重新截图后追问") : "继续回答";
+  button.addEventListener("click", () => {
+    if (aiRequestPending) return;
+    if (needsAttachment) {
+      showToast(question.attachment === "image" ? "历史图片未长期保存，请重新添加图片" : "历史截图需重新框选，才能结合截图继续提问");
+      if (question.attachment === "image") elements.aiQuestionInput.focus();
+      return;
+    }
+    askPdfAi("继续上一条回答", {
+      pageNumber: question.pageNumber,
+      imageDataUrl: options.imageDataUrl,
+      attachment: question.attachment,
+      continuation: { question: question.originalQuestion || question.content, content: partial }
+    });
+  });
+  getAiMessageActions(message).appendChild(button);
 }
 
 function requestPdfAiStream(payload, onChunk = () => {}, signal) {
@@ -2015,12 +2199,12 @@ function appendAiMessage(role, content, options = {}) {
   if (options.imageDataUrl) {
     const image = document.createElement("img");
     image.src = options.imageDataUrl;
-    image.alt = "PDF 框选截图";
+    image.alt = options.attachment === "image" ? "提问附图" : "PDF 框选截图";
     message.appendChild(image);
-  } else if (options.attachment === "screenshot") {
+  } else if (options.attachment === "screenshot" || options.attachment === "image") {
     const attachment = document.createElement("span");
     attachment.className = "pdf-ai-attachment";
-    attachment.textContent = "截图提问 · 图片未长期保存";
+    attachment.textContent = options.attachment === "image" ? "图片提问 · 原图未长期保存" : "截图提问 · 图片未长期保存";
     message.appendChild(attachment);
   }
   const body = document.createElement("div");
@@ -2029,10 +2213,12 @@ function appendAiMessage(role, content, options = {}) {
     body.innerHTML = '<span class="pdf-ai-loading" aria-label="AI 正在回答"><i></i><i></i><i></i></span>';
   } else if (role === "assistant") {
     LexiLoopPdfAiRenderer.renderInto(body, content);
+    linkAiMessageCitations(body, options.citations);
   } else {
     body.textContent = content;
   }
   message.appendChild(body);
+  if (role === "assistant") appendAiAnswerImages(message, options);
   if (options.meta) appendAiMessageMeta(message, options.meta);
   if (role === "assistant" && !options.loading && !options.error && String(content || "").trim()) {
     appendAiMessageActions(message);
@@ -2041,6 +2227,26 @@ function appendAiMessage(role, content, options = {}) {
   if (!options.deferNodeNav) renderAiMessageNodes();
   scrollAiMessagesToBottom();
   return { message, body };
+}
+
+function rememberAiAnswerImages(id, images) {
+  aiSessionImages.set(id, images);
+  let chars = [...aiSessionImages.values()].flat().reduce((sum, source) => sum + source.length, 0);
+  while (chars > 24_000_000) {
+    const [firstId, sources] = aiSessionImages.entries().next().value;
+    chars -= sources.reduce((sum, source) => sum + source.length, 0);
+    aiSessionImages.delete(firstId);
+  }
+}
+
+function appendAiAnswerImages(message, options) {
+  const rendered = (options.images || []).map(source => LexiLoopPdfAiRenderer.answerImage(source, "AI 返回的图片", true)).filter(Boolean);
+  if (rendered.length) {
+    const group = document.createElement("div");
+    group.className = "pdf-ai-answer-images";
+    group.append(...rendered);
+    message.appendChild(group);
+  } else if (options.hasImages) appendAiMessageMeta(message, "回答图片仅在本次阅读中显示");
 }
 
 function appendAiStreamChunk(target, chunk) {
@@ -2055,6 +2261,7 @@ function appendAiStreamChunk(target, chunk) {
     target.streamFrame = 0;
     const previousScrollTop = elements.aiMessages.scrollTop;
     LexiLoopPdfAiRenderer.renderInto(target.body, target.streamContent);
+    linkAiMessageCitations(target.body, target.citations);
     if (target.streamShouldFollow) scrollAiMessagesToBottom();
     else elements.aiMessages.scrollTop = previousScrollTop;
   });
@@ -2067,8 +2274,12 @@ function completeAiMessage(target, content, options = {}) {
   const rawContent = String(content || "");
   target.message.dataset.rawContent = options.error ? "" : rawContent;
   if (options.error) target.body.textContent = rawContent;
-  else LexiLoopPdfAiRenderer.renderInto(target.body, rawContent);
+  else {
+    LexiLoopPdfAiRenderer.renderInto(target.body, rawContent);
+    linkAiMessageCitations(target.body, options.citations);
+  }
   target.message.classList.toggle("is-error", Boolean(options.error));
+  if (!options.error) appendAiAnswerImages(target.message, options);
   if (options.meta) appendAiMessageMeta(target.message, options.meta);
   if (!options.error && rawContent.trim()) appendAiMessageActions(target.message);
   if (options.settingsAction) {
@@ -2083,6 +2294,40 @@ function completeAiMessage(target, content, options = {}) {
   renderAiMessageNodes();
   if (shouldFollow) scrollAiMessagesToBottom();
   else requestAnimationFrame(() => { elements.aiMessages.scrollTop = previousScrollTop; });
+}
+
+function linkAiMessageCitations(container, citations = []) {
+  LexiLoopPdfAiRenderer.linkPageReferences(container, pdfDocument?.numPages || 0, (reference) => {
+    const candidates = citations.filter(item => item.pageNumber === reference.pageNumber
+      && (reference.fragmentNumber == null || item.fragmentNumber === reference.fragmentNumber));
+    const snippet = candidates.length === 1 ? candidates[0].snippet : "";
+    jumpToAiCitation(reference.pageNumber, snippet);
+  });
+}
+
+async function jumpToAiCitation(pageNumber, snippet) {
+  const view = pageViews.get(pageNumber);
+  if (!view) return;
+  const jump = ++aiCitationJump;
+  const generation = documentGeneration;
+  clearTimeout(aiCitationHighlightTimer);
+  globalThis.CSS?.highlights?.delete("lexiloop-ai-citation");
+  if (readingMode === "translation") {
+    setReadingMode("source");
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (jump !== aiCitationJump || generation !== documentGeneration) return;
+  }
+  scrollToPage(pageNumber, false);
+  if (!snippet || snippet.length < 8) return;
+  try { await renderPage(view); } catch { return; }
+  if (jump !== aiCitationJump || generation !== documentGeneration || currentPage !== pageNumber) return;
+  const matches = findRangesInTextLayer(view.textLayer, LexiLoopPdfFind.buildPattern(snippet));
+  if (matches.length !== 1 || !globalThis.CSS?.highlights || typeof Highlight !== "function") return;
+  CSS.highlights.set("lexiloop-ai-citation", new Highlight(matches[0]));
+  const stage = elements.pageStage.getBoundingClientRect();
+  const rect = matches[0].getBoundingClientRect();
+  elements.pageStage.scrollTo({ top: Math.max(0, elements.pageStage.scrollTop + rect.top - stage.top - stage.height / 3), behavior: "instant" });
+  aiCitationHighlightTimer = setTimeout(() => CSS.highlights.delete("lexiloop-ai-citation"), 4500);
 }
 
 function resetAiStreamTarget(target) {
@@ -2311,30 +2556,26 @@ async function loadAiConversation(key) {
   }
 }
 
-function persistAiConversation() {
+function persistAiConversation({ messages = [], removeId = "" } = {}) {
   const key = documentKey;
   if (!key) return Promise.resolve();
   syncActiveAiConversation();
   renderAiConversationList();
-  const entry = {
+  const conversation = activeAiConversation();
+  if (!conversation) return Promise.resolve();
+  const change = {
     title: sourceTitle,
     sourceUrl,
-    activeConversationId: activeAiConversationId,
-    conversations: aiConversations.map((conversation) => ({
-      ...conversation,
-      messages: conversation.messages.map((message) => ({ ...message }))
-    }))
+    removeId,
+    conversation: { ...conversation, messages }
   };
   aiHistoryWrite = aiHistoryWrite.catch(() => {}).then(async () => {
-    const stored = await chrome.storage.local.get(LexiLoopPdfAiHistory.HISTORY_KEY);
-    const next = LexiLoopPdfAiHistory.updateDocumentHistory(
-      stored[LexiLoopPdfAiHistory.HISTORY_KEY],
-      key,
-      entry
-    );
-    await chrome.storage.local.set({ [LexiLoopPdfAiHistory.HISTORY_KEY]: next });
-  });
-  aiHistoryWrite.catch((error) => {
+    const result = await chrome.runtime.sendMessage({
+      type: "PDF_AI_HISTORY_CHANGE", key, change: { ...change, create: conversation.unsaved === true }
+    });
+    if (!result?.ok) throw new Error(result?.error || "会话未写入");
+    conversation.unsaved = false;
+  }).catch((error) => {
     console.warn("LexiLoop PDF AI history save failed", error);
     if (key === documentKey) showToast('会话保存失败：' + (error?.message || '请检查本机存储空间'));
   });
@@ -2459,17 +2700,19 @@ async function openPdfAiSettings() {
   if (!response?.ok) showToast(response?.error || "无法打开 AI 设置");
 }
 
-async function buildAiQuestionContext(question, pageNumber, screenshotOnly = false) {
+async function buildAiQuestionContext(question, pageNumber, screenshot = false, signal, history = []) {
+  const retrieval = LexiLoopPdfAiContext;
+  const mode = retrieval.classifyQuestion(question, screenshot ? "screenshot" : "", pageNumber);
   let pages;
-  const currentPageQuestion = /当前页|这一页|本页|current page|this page/i.test(question);
-  if (screenshotOnly || currentPageQuestion) {
-    const page = await readAiPage(pageNumber);
-    pages = page ? [page] : [];
+  if (mode === "current" || mode === "nearby") {
+    const targets = mode === "current" ? [pageNumber] : retrieval.nearbyPageNumbers(pageNumber);
+    pages = (await waitForAiContext(Promise.all(targets.map(page => readAiPage(page))), signal)).filter(Boolean);
   } else {
-    pages = await ensurePdfAiContext();
+    pages = await ensurePdfAiContext(signal);
   }
-  const mode = screenshotOnly ? "screenshot" : currentPageQuestion ? "current" : "";
-  const selected = LexiLoopPdfAiContext.selectPdfContext(pages, question, pageNumber, { mode });
+  const priorQuestion = mode === "contextual"
+    ? history.findLast(item => item.role === "user" && item.content !== question)?.content : "";
+  const selected = retrieval.selectPdfContext(pages, question, pageNumber, { mode, priorQuestion });
   updateAiContextStatus(
     selected.pageNumbers.length
       ? `检索第 ${selected.pageNumbers.join("、")} 页 · ${selected.fragmentCount || 0} 个片段`
@@ -2489,27 +2732,40 @@ async function readAiPage(pageNumber) {
   };
 }
 
-async function ensurePdfAiContext() {
-  if (aiContextPages.length === pdfDocument?.numPages) return aiContextPages;
-  if (aiContextPromise) return aiContextPromise;
+async function ensurePdfAiContext(signal) {
   const generation = documentGeneration;
-  const work = (async () => {
-    const pages = [];
-    for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
-      if (generation !== documentGeneration || !pdfDocument) return [];
-      updateAiContextStatus(`正在读取 ${pageNumber}/${pdfDocument.numPages} 页`);
-      const page = await readAiPage(pageNumber);
-      if (page) pages.push(page);
+  const pageCount = pdfDocument?.numPages;
+  if (aiContextPages.length === pageCount) return aiContextPages;
+  if (pdfLibraryPaperId) {
+    const task = LexiLoopPdfLibrary.getPdfIndex(pdfLibraryPaperId).catch(() => null);
+    const index = await waitForAiContext(task, signal);
+    if (generation !== documentGeneration) return [];
+    if (Number(index?.version) === LexiLoopPdfIndex.INDEX_VERSION && index.fingerprint === documentKey
+      && !index.truncated && index.pages?.length === pageCount) {
+      aiContextPages = index.pages.map(({ pageNumber, text }) => ({ pageNumber, text }));
+      return aiContextPages;
     }
-    if (generation === documentGeneration) aiContextPages = pages;
-    return pages;
-  })();
-  aiContextPromise = work;
-  try {
-    return await work;
-  } finally {
-    if (aiContextPromise === work) aiContextPromise = null;
   }
+  const pages = [];
+  for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+    if (generation !== documentGeneration || !pdfDocument) return [];
+    signal?.throwIfAborted();
+    updateAiContextStatus(`正在读取 ${pageNumber}/${pageCount} 页`);
+    const page = await waitForAiContext(readAiPage(pageNumber), signal);
+    if (page) pages.push(page);
+  }
+  if (generation === documentGeneration) aiContextPages = pages;
+  return pages;
+}
+
+function waitForAiContext(task, signal) {
+  if (!signal) return task;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error("已停止生成"));
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    task.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 async function togglePdfCaptureMode() {
@@ -3065,14 +3321,13 @@ async function addCurrentPdfToLibrary() {
       const bytes = await pdfDocument.getData();
       const blob = new Blob([bytes], { type: "application/pdf" });
       currentPdfFileSize = blob.size;
-      await LexiLoopPdfLibrary.putPdfBlob(requestedId, blob);
+      await LexiLoopPdfLibrary.keepPdfBlob(requestedId, blob);
     }
     pdfLibraryPaperId = requestedId;
     currentLibraryPaper = await syncCurrentPdfLibraryPaper(true);
     showToast("已加入 PDF 文献库");
     setTimeout(() => ensureDocumentIndexed(false), 300);
   } catch (error) {
-    if (local) await LexiLoopPdfLibrary.deletePdfBlob(requestedId).catch(() => {});
     pdfLibraryPaperId = "";
     currentLibraryPaper = null;
     updateLibraryButton();
@@ -3085,10 +3340,11 @@ async function addCurrentPdfToLibrary() {
 async function syncCurrentPdfLibraryPaper(markOpened = false) {
   if (!pdfDocument || !pdfLibraryPaperId) return null;
   const existing = currentLibraryPaper;
-  const useEmbeddedTitle = !existing?.title || isGenericPaperTitle(existing.title, existing.fileName);
-  const title = useEmbeddedTitle && pdfEmbeddedMetadata.title
-    ? pdfEmbeddedMetadata.title
-    : (existing?.title || sourceTitle);
+  const useEmbeddedTitle = Boolean(sourceUrl) && !existing?.titleEdited
+    && (!existing?.title || isGenericPaperTitle(existing.title, existing.fileName));
+  const title = !sourceUrl && currentPdfFileName
+    ? LexiLoopPdfLibrary.localPdfTitle(currentPdfFileName, existing?.title, pdfEmbeddedMetadata.title, existing?.titleEdited)
+    : (useEmbeddedTitle && pdfEmbeddedMetadata.title ? pdfEmbeddedMetadata.title : existing?.title || sourceTitle);
   const status = existing?.status === "finished" || currentPage >= pdfDocument.numPages
     ? "finished"
     : "reading";
@@ -3102,7 +3358,7 @@ async function syncCurrentPdfLibraryPaper(markOpened = false) {
     tags: existing?.tags?.length ? existing.tags : pdfEmbeddedMetadata.tags,
     sourceType: sourceUrl ? "remote" : "local",
     sourceUrl,
-    fileName: existing?.fileName || safePdfFileName(sourceTitle),
+    fileName: (!sourceUrl && currentPdfFileName) || existing?.fileName || safePdfFileName(sourceTitle),
     fileSize: currentPdfFileSize,
     pageCount: pdfDocument.numPages,
     currentPage,
@@ -3110,11 +3366,13 @@ async function syncCurrentPdfLibraryPaper(markOpened = false) {
     status,
     ...(markOpened ? { lastOpenedAt: new Date().toISOString() } : {})
   };
-  const response = await chrome.runtime.sendMessage({ type: "PDF_LIBRARY_UPSERT", paper });
+  const response = await chrome.runtime.sendMessage({
+    type: "PDF_LIBRARY_UPSERT", paper, existingOnly: Boolean(existing), localImport: !existing && !sourceUrl
+  });
   if (!response?.ok || !response.paper) throw new Error(response?.error || "文献库更新失败");
   currentLibraryPaper = response.paper;
   pdfLibraryPaperId = response.paper.id;
-  if (useEmbeddedTitle && response.paper.title && response.paper.title !== sourceTitle) {
+  if (response.paper.title && response.paper.title !== sourceTitle) {
     sourceTitle = response.paper.title;
     document.documentElement.dataset.lexiloopSourceTitle = sourceTitle;
     document.title = `${sourceTitle} - LexiLoop`;
@@ -3170,7 +3428,7 @@ async function ensureDocumentIndexed(force = false) {
       && Number(existing.pageCount) === pageCount;
     if (reusable && !force) {
       const status = LexiLoopPdfIndex.needsOcr(existing) ? "needs-ocr" : "ready";
-      aiContextPages = existing.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text }));
+      if (!existing.truncated) aiContextPages = existing.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text }));
       await patchPaperIndexState(paperId, {
         indexStatus: status,
         indexVersion: existing.version,
@@ -3233,9 +3491,9 @@ async function ensureDocumentIndexed(force = false) {
       truncated
     });
     if (generation !== documentGeneration || paperId !== pdfLibraryPaperId) return null;
-    await LexiLoopPdfLibrary.putPdfIndex(paperId, index);
+    await LexiLoopPdfLibrary.putPdfIndex(paperId, index, { requirePaper: true });
     const status = LexiLoopPdfIndex.needsOcr(index) ? "needs-ocr" : "ready";
-    aiContextPages = index.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text }));
+    if (!index.truncated) aiContextPages = index.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text }));
     await patchPaperIndexState(paperId, {
       indexStatus: status,
       indexVersion: index.version,
@@ -3331,7 +3589,7 @@ async function downloadPdf() {
   try {
     const bytes = await pdfDocument.getData();
     const url = makePdfBlobUrl(bytes);
-    const filename = safePdfFileName(sourceTitle);
+    const filename = safePdfFileName((!sourceUrl && currentPdfFileName) || sourceTitle);
     if (typeof chrome.downloads?.download === "function") {
       await chrome.downloads.download({ url, filename });
     } else {
@@ -3483,6 +3741,9 @@ function showError(message) {
 async function cleanupDocument() {
   await flushLibraryProgress().catch((error) => console.warn("LexiLoop PDF progress flush failed", error));
   documentGeneration += 1;
+  aiCitationJump += 1;
+  clearTimeout(aiCitationHighlightTimer);
+  globalThis.CSS?.highlights?.delete("lexiloop-ai-citation");
   aiAbortController?.abort();
   aiAbortController = null;
   translationRun += 1;
@@ -3513,7 +3774,6 @@ async function cleanupDocument() {
   document.body.classList.remove("ai-panel-resizing");
   setAiPanelOpen(false, false);
   aiContextPages = [];
-  aiContextPromise = null;
   aiRequestPending = false;
   elements.sendAiQuestionButton.disabled = false;
   elements.aiQuestionInput.disabled = false;
@@ -3525,6 +3785,7 @@ async function cleanupDocument() {
   documentKey = "";
   pdfLibraryPaperId = "";
   currentLibraryPaper = null;
+  currentPdfFileName = "";
   pdfEmbeddedMetadata = {};
   currentPdfFileSize = 0;
   clearTimeout(libraryProgressTimer);

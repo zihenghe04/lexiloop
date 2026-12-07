@@ -14,6 +14,7 @@ export const THEME_KEY = "lexiloopReaderTheme";
 
 let demoWordState = demoWords.map((word) => ({ ...word }));
 let demoPaperState = demoPapers.map((paper) => ({ ...paper }));
+let demoTrash = [];
 
 export function isPreview() {
   return !(typeof chrome !== "undefined" && chrome?.runtime?.id);
@@ -108,12 +109,37 @@ export async function patchPaper(id, changes) {
 
 export async function removePaper(id) {
   if (isPreview()) {
+    const item = demoPaperState.find(paper => paper.id === id);
+    if (item) demoTrash.unshift({ paper: item, removedAt: new Date().toISOString() });
     demoPaperState = demoPaperState.filter((paper) => paper.id !== id);
     await pause(60);
     return demoPaperState;
   }
   const response = await request("PDF_LIBRARY_REMOVE", { id });
   return Array.isArray(response.papers) ? response.papers : [];
+}
+
+export async function getPdfTrash() {
+  if (isPreview()) return [...demoTrash];
+  return (await request("PDF_LIBRARY_TRASH")).trash || [];
+}
+
+export async function restorePdfFromTrash(id) {
+  if (isPreview()) {
+    const item = demoTrash.find(({ paper }) => paper.id === id);
+    if (item) demoPaperState.unshift(item.paper);
+    demoTrash = demoTrash.filter(({ paper }) => paper.id !== id);
+    return [...demoTrash];
+  }
+  return (await request("PDF_LIBRARY_RESTORE", { id })).trash || [];
+}
+
+export async function purgePdfTrash(ids) {
+  if (isPreview()) {
+    demoTrash = demoTrash.filter(({ paper }) => !ids.includes(paper.id));
+    return [...demoTrash];
+  }
+  return (await request("PDF_LIBRARY_PURGE", { ids })).trash || [];
 }
 
 export async function upsertPaper(paper) {
@@ -134,7 +160,7 @@ async function localPdfId(file) {
   return `local-${Date.now().toString(16)}`;
 }
 
-// 导入本地 PDF：写入 IndexedDB（复用 pdf-library.js 的 putPdfBlob），再登记到文献库
+// 文件按内容去重。若后台回复丢失，保留文件供重试，避免删掉已登记的副本。
 export async function importLocalPdf(file) {
   if (!file) throw new Error("没有选择文件");
   if (file.type && file.type !== "application/pdf" && !/\.pdf$/i.test(file.name)) {
@@ -159,25 +185,22 @@ export async function importLocalPdf(file) {
     return paper;
   }
   const lib = globalThis.LexiLoopPdfLibrary;
-  if (!lib?.putPdfBlob) throw new Error("PDF 模块未加载，请重新加载扩展");
+  if (!lib?.keepPdfBlob) throw new Error("PDF 模块未加载，请重新加载扩展");
   const id = await localPdfId(file);
-  await lib.putPdfBlob(id, file);
-  try {
-    const response = await request("PDF_LIBRARY_UPSERT", {
-      paper: {
-        id,
-        title: file.name.replace(/\.pdf$/i, "") || file.name,
-        fileName: file.name,
-        fileSize: file.size,
-        sourceType: "local",
-        status: "unread"
-      }
-    });
-    return response.paper || { id };
-  } catch (error) {
-    try { await lib.deletePdfBlob?.(id); } catch {}
-    throw error;
-  }
+  await lib.keepPdfBlob(id, file);
+  const response = await request("PDF_LIBRARY_UPSERT", {
+    localImport: true,
+    paper: {
+      id,
+      title: file.name.replace(/\.pdf$/i, "") || file.name,
+      fileName: file.name,
+      fileSize: file.size,
+      sourceType: "local",
+      status: "unread"
+    }
+  });
+  if (!response.paper) throw new Error("文件已保存，文献未登记，请重新导入");
+  return response.paper;
 }
 
 export function backupModule() {
@@ -218,8 +241,8 @@ export async function assignRoles(roles) {
   return request("ASSIGN_CONNECTION_ROLES", { roles });
 }
 
-export async function testProvider(config, apiKey) {
-  return request("TEST_TRANSLATION_PROVIDER", { config, apiKey });
+export async function testProvider(config, apiKey, role = "translation") {
+  return request(role === "ai" ? "TEST_PDF_AI_PROVIDER" : "TEST_TRANSLATION_PROVIDER", { config, apiKey });
 }
 
 export async function listModels(config, apiKey) {
@@ -357,6 +380,8 @@ function demoResponse(type, payload = {}) {
       return { ok: true };
     case "TEST_TRANSLATION_PROVIDER":
       return { ok: true, message: "连接成功（演示）", sample: "The quick brown fox jumps over the lazy dog." };
+    case "TEST_PDF_AI_PROVIDER":
+      return { ok: true, answer: "PDF AI OK（演示）", model: payload.config?.pdfAiModel || payload.config?.openaiModel };
     case "LIST_API_MODELS":
       return { ok: true, models: ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "grok-4.7", "grok-4.6"] };
     default:

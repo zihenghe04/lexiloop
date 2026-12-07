@@ -1,4 +1,4 @@
-importScripts("pdf-library.js", "pdf-knowledge.js", "paper-metadata.js", "oauth-provider.js", "translation-providers.js", "vocab-io.js");
+importScripts("pdf-library.js", "pdf-knowledge.js", "pdf-ai-history.js", "paper-metadata.js", "oauth-provider.js", "translation-providers.js", "vocab-io.js");
 
 const MENU_ID = "lexiloop-translate-selection";
 const PDF_MENU_ID = "lexiloop-open-pdf-reader";
@@ -20,6 +20,8 @@ const paperMetadata = globalThis.LexiLoopPaperMetadata;
 
 let recordQueue = Promise.resolve();
 let knowledgeQueue = Promise.resolve();
+let aiHistoryQueue = Promise.resolve();
+let connectionQueue = Promise.resolve();
 let pdfLibraryQueue = Promise.resolve();
 let offscreenDocumentPromise = null;
 const pdfTakeovers = new Map();
@@ -89,9 +91,11 @@ chrome.runtime.onConnect?.addListener((port) => {
   if (port.name !== "lexiloop-pdf-ai-stream") return;
   let disconnected = false;
   let started = false;
+  let heartbeat;
   const controller = new AbortController();
   port.onDisconnect.addListener(() => {
     disconnected = true;
+    clearInterval(heartbeat);
     controller.abort();
   });
   port.onMessage.addListener((message) => {
@@ -99,18 +103,26 @@ chrome.runtime.onConnect?.addListener((port) => {
     started = true;
     const send = (payload) => {
       if (!disconnected) {
-        try { port.postMessage(payload); } catch { disconnected = true; }
+        try { port.postMessage(payload); } catch {
+          disconnected = true;
+          clearInterval(heartbeat);
+          controller.abort();
+        }
       }
     };
+    // Keep the service worker available during silent gaps in an active PDF request.
+    heartbeat = setInterval(() => send({ type: "heartbeat" }), 20000);
     translationProviders.askPdfQuestionStream({
       question: message.question,
       context: message.context,
       history: message.history,
       imageDataUrl: message.imageDataUrl,
+      generateImage: message.generateImage === true,
       title: message.title
     }, { signal: controller.signal }, (text) => send({ type: "chunk", text }))
       .then((result) => send({ type: "done", ok: true, ...result }))
-      .catch((error) => send({ type: "done", ...providerErrorResponse(error) }));
+      .catch((error) => send({ type: "done", ...providerErrorResponse(error) }))
+      .finally(() => clearInterval(heartbeat));
   });
 });
 
@@ -154,6 +166,13 @@ async function handleTranslateCommand(tab) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === "PDF_AI_HISTORY_CHANGE") {
+    if (sender.url?.split(/[?#]/, 1)[0] !== chrome.runtime.getURL("pdf-reader.html")) return false;
+    queuePdfAiHistoryChange(message.key, message.change)
+      .then(() => sendResponse({ ok: true }))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message.type === 'WORD_MUTATE') {
     queueWordMutation(message).then(() => sendResponse({ ok: true }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
@@ -198,7 +217,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const url = result.authUrl || result.verificationUri;
       if (url) {
         const parsed = new URL(url);
-        const hosts = provider === "grok" ? ["accounts.x.ai", "auth.x.ai"] : ["auth.openai.com"];
+        const hosts = provider === "grok" ? ["accounts.x.ai", "auth.x.ai"] : ["auth.openai.com", "chatgpt.com"];
         if (parsed.protocol !== "https:" || !hosts.includes(parsed.hostname)) throw new Error("授权地址异常");
         await chrome.tabs.create({ url: parsed.href });
       }
@@ -224,7 +243,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "PDF_LIBRARY_UPSERT") {
-    queuePdfLibraryMutation((papers) => pdfLibrary.upsertPaper(papers, message.paper))
+    queuePdfLibraryMutation(async (papers, trash) => {
+      const id = message.paper?.id;
+      if (message.existingOnly && !papers.some(item => item.id === id)) {
+        throw new Error("文献已从库中移除，可在回收站恢复");
+      }
+      if (message.paper && pdfLibrary.findPaper(trash.map(({ paper }) => paper), message.paper)) {
+        throw new Error("这篇文献在回收站，请先恢复");
+      }
+      if (message.localImport && !(await pdfLibrary.getPdfBlob(id))) {
+        throw new Error("未找到本地 PDF，请重新导入");
+      }
+      const paper = message.localImport && papers.find(item => item.id === message.paper?.id);
+      return paper ? { papers, paper } : pdfLibrary.upsertPaper(papers, message.paper);
+    })
       .then(({ papers, paper }) => sendResponse({ ok: true, papers, paper }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -238,12 +270,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "PDF_LIBRARY_REMOVE") {
-    queuePdfLibraryMutation((papers) => ({
-      papers: pdfLibrary.removePaper(papers, message.id),
-      paper: null
-    }))
+    queuePdfLibraryMutation((papers, trash) => {
+      const paper = papers.find(item => item.id === message.id);
+      if (!paper) return { papers };
+      return {
+        papers: pdfLibrary.removePaper(papers, message.id),
+        trash: [{ paper, removedAt: new Date().toISOString() }, ...trash.filter(item => item.paper.id !== paper.id)]
+      };
+    })
       .then(({ papers }) => sendResponse({ ok: true, papers }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === "PDF_LIBRARY_TRASH" || message.type === "PDF_LIBRARY_RESTORE"
+    || message.type === "PDF_LIBRARY_PURGE") {
+    if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
+    if (message.type === "PDF_LIBRARY_TRASH") {
+      pdfLibraryQueue.catch(() => {}).then(async () => {
+        const key = pdfLibrary.TRASH_KEY;
+        const stored = await chrome.storage.local.get(key);
+        sendResponse({ ok: true, trash: pdfLibrary.normalizeTrash(stored[key]) });
+      }).catch(error => sendResponse({ ok: false, error: error.message }));
+      return true;
+    }
+    queuePdfLibraryMutation(async (papers, trash) => {
+      const activeIds = new Set(papers.map(paper => paper.id));
+      if (message.type === "PDF_LIBRARY_RESTORE") {
+        const item = trash.find(entry => entry.paper.id === message.id);
+        if (!item) throw new Error("回收站中没有这篇文献");
+        if (pdfLibrary.findPaper(papers, item.paper)) throw new Error("文献库中已有同一篇文献");
+        return { papers: [item.paper, ...papers], trash: trash.filter(entry => entry !== item) };
+      }
+      const requested = new Set(Array.isArray(message.ids) ? message.ids : []);
+      const ids = trash.map(({ paper }) => paper.id).filter(id => requested.has(id) && !activeIds.has(id));
+      await pdfLibrary.purgePdfAssets(ids);
+      const removed = new Set(ids);
+      return { papers, trash: trash.filter(({ paper }) => !removed.has(paper.id)) };
+    })
+      .then(({ trash }) => sendResponse({ ok: true, trash }))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 
@@ -277,6 +343,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       context: message.context,
       history: message.history,
       imageDataUrl: message.imageDataUrl,
+      generateImage: message.generateImage === true,
       title: message.title
     })
       .then((result) => sendResponse({ ok: true, ...result }))
@@ -314,7 +381,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "ASSIGN_CONNECTION_ROLES") {
     if (sender.tab) return false;
-    translationProviders.assignRoles(message.roles || {})
+    queueConnectionChange(() => translationProviders.assignRoles(message.roles || {}))
       .then((settings) => sendResponse({ ok: true, ...settings }))
       .catch((error) => sendResponse(providerErrorResponse(error)));
     return true;
@@ -322,19 +389,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "REMOVE_CONNECTION") {
     if (sender.tab) return false;
-    translationProviders.removeConnection(String(message.id || ""))
+    queueConnectionChange(() => translationProviders.removeConnection(String(message.id || "")))
       .then((settings) => sendResponse({ ok: true, ...settings }))
       .catch((error) => sendResponse(providerErrorResponse(error)));
     return true;
   }
 
   if (message.type === "SAVE_TRANSLATION_SETTINGS") {
-    translationProviders.saveSettings(message.config, {
+    queueConnectionChange(() => translationProviders.saveSettings(message.config, {
       apiKey: message.apiKey,
       clearApiKey: Boolean(message.clearApiKey),
       activate: message.activate !== false,
       connection: message.connection
-    })
+    }))
       .then((settings) => sendResponse({ ok: true, ...settings }))
       .catch((error) => sendResponse(providerErrorResponse(error)));
     return true;
@@ -458,14 +525,36 @@ async function readPdfLibrary() {
   return pdfLibrary.normalizeLibrary(stored[pdfLibrary.LIBRARY_KEY]);
 }
 
+function queueConnectionChange(mutate) {
+  const task = connectionQueue.then(mutate);
+  connectionQueue = task.catch(() => {});
+  return task;
+}
+
+function queuePdfAiHistoryChange(documentKey, change) {
+  const key = LexiLoopPdfAiHistory.HISTORY_KEY;
+  const task = aiHistoryQueue.then(async () => {
+    const stored = await chrome.storage.local.get(key);
+    const next = LexiLoopPdfAiHistory.applyChange(stored[key], documentKey, change);
+    await chrome.storage.local.set({ [key]: next });
+  });
+  aiHistoryQueue = task.catch(() => {});
+  return task;
+}
+
 function queuePdfLibraryMutation(mutator) {
   const work = pdfLibraryQueue.catch(() => {}).then(async () => {
-    const papers = await readPdfLibrary();
-    const result = mutator(papers) || { papers, paper: null };
+    const { LIBRARY_KEY, TRASH_KEY } = pdfLibrary;
+    const stored = await chrome.storage.local.get([LIBRARY_KEY, TRASH_KEY]);
+    const papers = pdfLibrary.normalizeLibrary(stored[LIBRARY_KEY]);
+    const trash = pdfLibrary.normalizeTrash(stored[TRASH_KEY]);
+    const result = await mutator(papers, trash) || { papers };
     const normalized = pdfLibrary.normalizeLibrary(result.papers);
-    await chrome.storage.local.set({ [pdfLibrary.LIBRARY_KEY]: normalized });
+    const nextTrash = result.trash ? pdfLibrary.normalizeTrash(result.trash) : trash;
+    await chrome.storage.local.set({ [LIBRARY_KEY]: normalized, ...(result.trash ? { [TRASH_KEY]: nextTrash } : {}) });
     return {
       papers: normalized,
+      trash: nextTrash,
       paper: result.paper ? pdfLibrary.findPaper(normalized, { id: result.paper.id }) : null
     };
   });
@@ -683,7 +772,7 @@ async function translate(text, requestedTarget, maxLength = MAX_TEXT_LENGTH) {
   const errors = [];
 
   // 有道词典是中英互译，目标语言不是中文时直接走通用翻译
-  if (isEnglishWord(original) && String(targetLanguage).startsWith("zh")) {
+  if (String(targetLanguage).startsWith("zh") && translationProviders.englishLookupTerm(original)) {
     try {
       const dictionaryResult = await translationProviders.dictionaryLookup(original, targetLanguage);
       if (dictionaryResult) return dictionaryResult;
@@ -779,7 +868,10 @@ function queueWordMutation({ id, action, grade, expectedDueAt, word: snapshot, i
 async function recordLookup(result, metadata) {
   const stored = await chrome.storage.local.get(WORDS_KEY);
   const words = migrateWords(stored[WORDS_KEY]);
-  const normalized = normalizeTerm(result.original);
+  const original = result.service === "有道词典"
+    ? translationProviders.englishLookupTerm(result.original) || result.original
+    : result.original;
+  const normalized = normalizeTerm(original);
   const existingIndex = words.findIndex((word) => normalizeTerm(word.original) === normalized);
   const existing = existingIndex >= 0 ? words[existingIndex] : null;
   const now = new Date().toISOString();
@@ -793,7 +885,7 @@ async function recordLookup(result, metadata) {
   };
   const entry = {
     id: existing?.id || crypto.randomUUID(),
-    original: result.original,
+    original,
     translated: result.translated,
     detectedLanguage: result.detectedLanguage,
     targetLanguage: result.targetLanguage,
@@ -926,10 +1018,6 @@ async function preferredTargetLanguage() {
 
 function hasCjk(value) {
   return /[\u3400-\u9fff]/u.test(value);
-}
-
-function isEnglishWord(value) {
-  return /^[A-Za-z][A-Za-z'-]{0,79}$/.test(value);
 }
 
 function validDate(value) {

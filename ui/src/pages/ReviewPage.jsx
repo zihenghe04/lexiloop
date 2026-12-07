@@ -78,18 +78,18 @@ export default function ReviewPage({ active = true, words, onRefresh, onPractice
   const meanings = (current.meanings || []).map((group) => `${group.partOfSpeech ? `${group.partOfSpeech} ` : ""}${(group.definitions || []).join("；")}`).filter(Boolean);
   return (
     <div className="page-content review-page">
-      <div className="page-heading"><div><span className="eyebrow">SPACED REPETITION</span><h1>温故，知新。</h1></div><span className="count-badge">还剩 {queue.length}</span></div>
+      <header className="page-head"><h1>复习</h1><span className="meta-count">还剩 {queue.length}</span></header>
       <div className="mb-4"><div className="mb-2 flex justify-between text-[11px] text-muted-foreground"><span>本轮进度</span><span className="tabular-nums">{done} / {done + queue.length}</span></div><Meter value={done / (done + queue.length)} /></div>
       <AnimatePresence mode="wait" initial={false}>
-        <motion.div key={current.id} className="review-flashcard" initial={{ opacity: 0, x: 12 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -10 }} transition={{ duration: 0.14 }}>
-          <span className="eyebrow mb-6">想一想，这个词是什么意思？</span>
+        <motion.div key={current.id} className="review-flashcard" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}>
+          <span className="section-title">先回想，再揭晓</span>
           <h2 className="word-display">{current.original}</h2>
-          {formatPhonetics(current.phonetics) ? <p className="mt-2 text-ui-sm text-muted-foreground">{formatPhonetics(current.phonetics)}</p> : null}
+          {formatPhonetics(current.phonetics) ? <p className="phonetic">{formatPhonetics(current.phonetics)}</p> : null}
           <SpeakButton text={current.original} audio={current.audio} language={current.detectedLanguage} className="mt-2" />
           {lookup?.context ? <blockquote className="review-context">{lookup.context}</blockquote> : null}
           <div className="review-answer" data-revealed={revealed}>
             {revealed ? <div className="animate-rise">{meanings.length ? meanings.map((line) => <p key={line} className="mt-1 text-ui leading-relaxed text-foreground">{line}</p>) : <p>{current.translated || "（没有释义）"}</p>}
-              {sourceKind(lookup?.source) !== "none" ? <button type="button" className="mt-3 inline-flex items-center gap-1 text-[11px] text-primary" onClick={() => openWordSource(current, lookup.source).catch(error => showToast(error.message, { tone: "error" }))}><Icon name="external" size={11} />回到原文上下文</button> : null}
+              {sourceKind(lookup?.source) !== "none" ? <button type="button" className="source-link" onClick={() => openWordSource(current, lookup.source).catch(error => showToast(error.message, { tone: "error" }))}><Icon name="external" size={11} />回到原文上下文</button> : null}
             </div> : <span className="text-[11px] text-muted-foreground">先回想，再揭晓。</span>}
           </div>
         </motion.div>

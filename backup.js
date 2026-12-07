@@ -1,17 +1,25 @@
 (() => {
-  const KEYS = ['lexiloopWords', 'lexiloopSettings', 'lexiloopPdfLibrary', 'lexiloopPdfAnnotations', 'lexiloopPdfAiHistory', 'lexiloopPdfKnowledge'];
+  const LIBRARY = 'lexiloopPdfLibrary';
+  const TRASH = 'lexiloopPdfTrash';
+  const KEYS = ['lexiloopWords', 'lexiloopSettings', LIBRARY, TRASH, 'lexiloopPdfAnnotations', 'lexiloopPdfAiHistory', 'lexiloopPdfKnowledge'];
+  const MANIFEST = 'lexiloop-backup.json';
   const MAX_BYTES = 100 * 1024 * 1024;
-  function validate(value) {
-    if (!value || value.format !== 'lexiloop-backup' || value.version !== 1) throw new Error('不是受支持的 LexiLoop 备份');
-    if (!value.local || typeof value.local !== 'object' || Array.isArray(value.local)) throw new Error('备份数据无效');
-    for (const key of Object.keys(value.local)) if (!KEYS.includes(key)) throw new Error('备份包含不允许导入的字段');
-    for (const key of ['lexiloopWords', 'lexiloopPdfLibrary']) {
-      if (value.local[key] !== undefined && !Array.isArray(value.local[key])) throw new Error('备份列表无效');
+  function validateLocal(local) {
+    if (!local || typeof local !== 'object' || Array.isArray(local)) throw new Error('备份数据无效');
+    for (const key of Object.keys(local)) if (!KEYS.includes(key)) throw new Error('备份包含不允许导入的字段');
+    for (const key of ['lexiloopWords', LIBRARY, TRASH]) {
+      if (local[key] !== undefined && !Array.isArray(local[key])) throw new Error('备份列表无效');
     }
     for (const key of ['lexiloopSettings', 'lexiloopPdfAnnotations', 'lexiloopPdfAiHistory', 'lexiloopPdfKnowledge']) {
-      const item = value.local[key];
+      const item = local[key];
       if (item !== undefined && (!item || typeof item !== 'object' || Array.isArray(item))) throw new Error('备份记录无效');
     }
+  }
+  function validate(value) {
+    if (!value || value.format !== 'lexiloop-backup'
+      || (value.version !== 1 && !(value.version === 2 && value.scope === 'light'))) throw new Error('不是受支持的 LexiLoop 备份');
+    validateLocal(value.local);
+    if (value.version === 2) return value;
     if (!Array.isArray(value.files) || !Array.isArray(value.indexes)) throw new Error('备份缺少 PDF 数据');
     const seen = new Set();
     for (const file of value.files) {
@@ -45,6 +53,15 @@
       tx.onabort = tx.onerror = () => { db.close(); reject(tx.error); };
     });
   }
+  async function readStoreRequest(name, action) {
+    const db = await database();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(name, 'readonly');
+      const request = action(tx.objectStore(name));
+      tx.oncomplete = () => { db.close(); resolve(request.result); };
+      tx.onabort = () => { db.close(); reject(tx.error || new Error('读取备份数据失败')); };
+    });
+  }
   async function replaceStores(data) {
     const db = await database();
     return new Promise((resolve, reject) => {
@@ -65,7 +82,12 @@
       reader.onload = () => resolve(String(reader.result).split(',')[1]); reader.readAsDataURL(blob);
     });
   }
-  async function exportData() {
+  async function exportData(options = {}) {
+    if (options.light) {
+      const local = await chrome.storage.local.get(KEYS);
+      const result = { format: 'lexiloop-backup', version: 2, scope: 'light', createdAt: new Date().toISOString(), local };
+      return new Blob([JSON.stringify(result)], { type: 'application/json' });
+    }
     const stores = await readStores();
     const size = stores.files.reduce((sum, item) => sum + item.blob.size, 0);
     if (size > MAX_BYTES * 0.7) throw new Error('PDF 总量超过当前单文件备份上限，请先单独保存大文件');
@@ -77,25 +99,115 @@
     return blob;
   }
   async function importData(file) {
-    if (file.size > MAX_BYTES) throw new Error('备份文件超过 100 MB');
     const parsed = validate(JSON.parse(await file.text()));
+    if (parsed.scope === 'light') return restoreData(resetIndexStatus(parsed.local), null);
     const files = parsed.files.map(item => {
       const binary = atob(item.base64);
       return { id: item.id, blob: new Blob([Uint8Array.from(binary, c => c.charCodeAt(0))], { type: 'application/pdf' }), updatedAt: Date.now() };
     });
-    // Rollback journal survives a page close between IndexedDB and chrome.storage writes.
+    return restoreData(parsed.local, { files, indexes: parsed.indexes });
+  }
+
+  function resetIndexStatus(local) {
+    const reset = (paper) => paper && typeof paper === 'object' ? {
+      ...paper, indexStatus: 'idle', indexVersion: 0, indexedPageCount: 0, indexCharacterCount: 0,
+      indexTruncated: false, indexError: '', indexedAt: ''
+    } : paper;
+    return {
+      ...local,
+      ...(local[LIBRARY] ? { [LIBRARY]: local[LIBRARY].map(reset) } : {}),
+      ...(local[TRASH] ? { [TRASH]: local[TRASH].map(item => ({ ...item, paper: reset(item?.paper) })) } : {})
+    };
+  }
+
+  async function writePart(folder, name, data) {
+    const file = await folder.getFileHandle(name, { create: true });
+    const writer = await file.createWritable();
+    try {
+      await writer.write(data);
+      await writer.close();
+    } catch (error) {
+      await writer.abort().catch(() => {});
+      throw error;
+    }
+  }
+
+  async function exportFolder(parent, onProgress = () => {}) {
+    const createdAt = new Date().toISOString();
+    const name = `LexiLoop-${createdAt.slice(0, 10)}-${crypto.randomUUID()}`;
+    const folder = await parent.getDirectoryHandle(name, { create: true });
+    const local = await chrome.storage.local.get(KEYS);
+    const manifest = { format: 'lexiloop-backup', version: 2, scope: 'folder', createdAt, local, files: [], indexes: [] };
+    let done = 0;
+    for (const storeName of ['files', 'indexes']) {
+      const keys = await readStoreRequest(storeName, store => store.getAllKeys());
+      for (const id of keys) {
+        const record = await readStoreRequest(storeName, store => store.get(id));
+        if (!record) throw new Error('备份期间文献发生变化，请重新备份');
+        const isPdf = storeName === 'files';
+        const part = `${storeName}-${manifest[storeName].length + 1}.${isPdf ? 'pdf' : 'json'}`;
+        const data = isPdf ? record.blob : new Blob([JSON.stringify(record)], { type: 'application/json' });
+        await writePart(folder, part, data);
+        manifest[storeName].push({ id, name: part, size: data.size });
+        onProgress(++done);
+      }
+    }
+    // A folder is importable only after its final manifest is committed.
+    await writePart(folder, MANIFEST, JSON.stringify(manifest));
+    return name;
+  }
+
+  async function importFolder(parts) {
+    const manifestFile = parts.get(MANIFEST);
+    if (!manifestFile) throw new Error('请选择包含 lexiloop-backup.json 的备份子文件夹');
+    const manifest = JSON.parse(await manifestFile.text());
+    if (manifest?.format !== 'lexiloop-backup' || manifest.version !== 2 || manifest.scope !== 'folder') throw new Error('备份目录格式不受支持');
+    validateLocal(manifest.local);
+    const stores = {};
+    for (const storeName of ['files', 'indexes']) {
+      const entries = manifest[storeName];
+      if (!Array.isArray(entries)) throw new Error('备份目录缺少文件清单');
+      const seen = new Set();
+      stores[storeName] = [];
+      for (const [index, entry] of entries.entries()) {
+        const isPdf = storeName === 'files';
+        const name = `${storeName}-${index + 1}.${isPdf ? 'pdf' : 'json'}`;
+        if (!entry || typeof entry.id !== 'string' || !entry.id || seen.has(entry.id) || entry.name !== name) {
+          throw new Error('备份目录的文件清单无效');
+        }
+        seen.add(entry.id);
+        const file = parts.get(name);
+        if (!file || file.size !== entry.size) throw new Error(`备份文件缺失或大小不符：${name}`);
+        const record = isPdf
+          ? { id: entry.id, blob: file.slice(0, file.size, 'application/pdf'), updatedAt: Date.now() }
+          : JSON.parse(await file.text());
+        if (record?.id !== entry.id) throw new Error(`索引与备份清单不符：${name}`);
+        stores[storeName].push(record);
+      }
+    }
+    return restoreData(manifest.local, stores);
+  }
+
+  function lockRestore(work) {
+    return globalThis.navigator?.locks?.request
+      ? navigator.locks.request('lexiloop-restore', work) : work();
+  }
+
+  function restoreData(local, stores) {
+    return lockRestore(() => replaceData(local, stores));
+  }
+
+  async function replaceData(local, stores) {
     if ((await chrome.storage.local.get('lexiloopRestorePending')).lexiloopRestorePending) throw new Error('上次恢复未结束，请点击恢复上次数据');
-    const before = { local: await chrome.storage.local.get(KEYS), ...(await readStores()) };
-    const db = await database(); db.close();
-    // Journal blobs use structured clone in a separate database.
+    const before = { local: await chrome.storage.local.get(KEYS), ...(stores ? await readStores() : {}) };
     await journal(before);
     await chrome.storage.local.set({ lexiloopRestorePending: true });
     try {
-      await replaceStores({ files, indexes: parsed.indexes });
+      if (stores) await replaceStores(stores);
       await chrome.storage.local.remove(KEYS);
-      await chrome.storage.local.set(parsed.local);
+      await chrome.storage.local.set(local);
       await chrome.storage.local.remove('lexiloopRestorePending');
-    } catch (error) { await recover(); throw error; }
+    } catch (error) { await recoverSnapshot(); throw error; }
   }
   async function journal(value) {
     const db = await new Promise((resolve, reject) => {
@@ -110,15 +222,16 @@
       tx.onabort = tx.onerror = () => { db.close(); reject(tx.error); };
     });
   }
-  async function recover() {
+  async function recoverSnapshot() {
     const before = await journal();
     if (!before) throw new Error('没有恢复前的数据快照');
-    await replaceStores(before);
+    if (Array.isArray(before.files) && Array.isArray(before.indexes)) await replaceStores(before);
     await chrome.storage.local.remove(KEYS);
     await chrome.storage.local.set(before.local);
     await chrome.storage.local.remove('lexiloopRestorePending');
   }
-  const api = { validate, exportData, importData, recover, KEYS };
+  const recover = () => lockRestore(recoverSnapshot);
+  const api = { validate, exportData, importData, exportFolder, importFolder, recover, KEYS };
   globalThis.LexiLoopBackup = api;
   if (typeof module !== 'undefined') module.exports = api;
 })();

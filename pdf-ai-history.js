@@ -1,16 +1,31 @@
 (() => {
   const HISTORY_KEY = "lexiloopPdfAiHistory";
 
+  function normalizeCitations(value) {
+    if (!Array.isArray(value)) return [];
+    return value.filter(item => Number.isSafeInteger(item?.pageNumber) && item.pageNumber > 0).slice(0, 32).map(item => ({
+      pageNumber: item.pageNumber,
+      ...(Number.isSafeInteger(item.fragmentNumber) && item.fragmentNumber > 0 ? { fragmentNumber: item.fragmentNumber } : {}),
+      snippet: String(item.snippet || "").slice(0, 120)
+    }));
+  }
+
   function normalizeMessage(value) {
     if (!value || typeof value !== "object") return null;
     const content = String(value.content || "").trim();
     if (!content) return null;
+    const citations = normalizeCitations(value.citations);
     return {
       role: value.role === "assistant" ? "assistant" : "user",
+      ...(value.id ? { id: String(value.id).slice(0, 200) } : {}),
       incomplete: value.incomplete === true,
       content,
+      ...(citations.length ? { citations } : {}),
+      ...(value.originalQuestion ? { originalQuestion: String(value.originalQuestion) } : {}),
+      ...(Number.isSafeInteger(value.pageNumber) && value.pageNumber > 0 ? { pageNumber: value.pageNumber } : {}),
       meta: String(value.meta || "").trim().slice(0, 400),
-      attachment: value.attachment === "screenshot" ? "screenshot" : "",
+      attachment: ["screenshot", "image"].includes(value.attachment) ? value.attachment : "",
+      ...(value.role === "assistant" && value.hasImages === true ? { hasImages: true } : {}),
       createdAt: Number(value.createdAt) || Date.now()
     };
   }
@@ -95,6 +110,41 @@
     return next;
   }
 
+  function applyChange(store, key, change) {
+    if (typeof key !== "string" || !key.trim() || key.length > 500) throw new Error("文档标识无效");
+    const current = store && typeof store === "object" && !Array.isArray(store) ? store : {};
+    const entry = normalizeEntry(Object.hasOwn(current, key) ? current[key] : null);
+    const conversations = entry.conversations.filter(({ id }) => id !== change.removeId);
+    const requested = normalizeConversation(change.conversation);
+    if (!requested) throw new Error("会话无效");
+    let target = conversations.find(({ id }) => id === requested.id);
+    if (!target) {
+      if (!change.create) throw new Error("该会话已在其他标签页删除或清空");
+      target = { ...requested, messages: [] };
+      conversations.push(target);
+    }
+    const ids = new Set(target.messages.map(message => message.id).filter(Boolean));
+    for (const message of requested.messages) {
+      if (message.id && ids.has(message.id)) continue;
+      target.messages.push(message);
+      if (message.id) ids.add(message.id);
+    }
+    if (requested.messages.length && target.title === "新对话") {
+      target.title = conversationTitle(target.messages) || target.title;
+    }
+    target.updatedAt = Date.now();
+    return {
+      ...current,
+      [key]: normalizeEntry({
+        title: change.title || entry.title,
+        sourceUrl: change.sourceUrl || entry.sourceUrl,
+        updatedAt: target.updatedAt,
+        activeConversationId: target.id,
+        conversations
+      })
+    };
+  }
+
   const api = Object.freeze({
     HISTORY_KEY,
     normalizeMessage,
@@ -103,7 +153,8 @@
     conversationTitle,
     normalizeStore,
     updateDocumentHistory,
-    removeDocumentHistory
+    removeDocumentHistory,
+    applyChange
   });
 
   globalThis.LexiLoopPdfAiHistory = api;

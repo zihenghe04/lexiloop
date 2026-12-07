@@ -42,6 +42,7 @@ export default function App() {
   const [commandQuery, setCommandQuery] = useState("");
   const [commandIndex, setCommandIndex] = useState(0);
   const commandInput = useRef(null);
+  const commandAnchor = useRef(null);
   const toastId = useRef(0);
   const intentId = useRef(0);
   const lastIntent = useRef({ key: "", at: 0 });
@@ -126,17 +127,20 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const cycleTheme = async () => {
+  const cycleTheme = async (event) => {
     if (themeBusy.current) return;
     const value = nextTheme(theme);
+    const rect = event.currentTarget.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
     const update = () => flushSync(() => { applyTheme(value); setTheme(value); });
     if (!document.startViewTransition || reduced) { update(); return; }
     themeBusy.current = true;
     const transition = document.startViewTransition(update);
     try {
       await transition.ready;
-      const x = innerWidth / 2, y = innerHeight / 2;
-      await document.documentElement.animate({ clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${Math.hypot(x, y)}px at ${x}px ${y}px)`] }, { duration: 440, easing: "cubic-bezier(.22,1,.36,1)", pseudoElement: "::view-transition-new(root)" }).finished;
+      const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+      await document.documentElement.animate({ clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] }, { duration: 520, easing: "cubic-bezier(0.16, 1, 0.3, 1)", pseudoElement: "::view-transition-new(root)" }).finished;
     } catch {} finally { themeBusy.current = false; }
   };
 
@@ -163,15 +167,14 @@ export default function App() {
     <MotionConfig reducedMotion="user" transition={{ type: "spring", stiffness: 420, damping: 34, mass: 0.75 }}>
       <div className="workspace-shell" style={frame ? { maxWidth: `${frame}px`, marginInline: "auto" } : undefined}>
         <header className="workspace-header">
-          <span className="brand-mark" aria-hidden="true"><Icon name="book" size={16} /></span>
-          <div className="brand-title">LexiLoop<span>READ. LEARN. REMEMBER.</span></div>
-          <div className="ml-auto flex items-center gap-0.5">
+          <div className="brand-title">LexiLoop</div>
+          <div className="header-actions">
             <button className="btn btn-ghost btn-icon" onClick={cycleTheme} title={`主题：${themeLabel}`} aria-label={`切换主题（当前${themeLabel}）`}><Icon name="sun" size={15} /></button>
-            <button className={`btn btn-icon ${tab === "settings" ? "btn-secondary" : "btn-ghost"}`} onClick={() => tab === "settings" ? setTab(previousTab.current) : selectTab("settings")} aria-label="设置"><Icon name="settings" size={15} /></button>
+            <button className="btn btn-ghost btn-icon" data-active={tab === "settings" ? "true" : "false"} onClick={() => tab === "settings" ? setTab(previousTab.current) : selectTab("settings")} aria-label="设置"><Icon name="settings" size={15} /></button>
           </div>
         </header>
         <div className="workspace-nav"><Segmented value={tab === "settings" ? "" : tab} onChange={selectTab} label="主导航" options={NAV.map(item => ({ value: item.id, label: item.label, icon: item.icon, count: counts[item.id] }))} className="main-tabs w-full" /></div>
-        <button className="workspace-search" onClick={() => { setCommandQuery(""); setCommandOpen(true); }}><Icon name="search" size={13} /><span>搜索词条、文献，快速前往…</span><kbd>⌘ K</kbd></button>
+        <button ref={commandAnchor} className="workspace-search" onClick={() => { setCommandQuery(""); setCommandOpen(true); }}><Icon name="search" size={13} /><span>搜索词条、文献，快速前往</span><kbd>⌘K</kbd></button>
         <main className="workspace-main">
           {!ready ? initError ? <Empty icon="refresh" title="暂时无法加载数据" hint={initError} action={<button className="btn" onClick={initialize}>重试</button>} /> : <div className="page-skeleton" role="status" aria-label="正在加载学习数据"><div /><div /><div /><div /></div> : <>
             {NAV.map(item => <section key={item.id} id={`panel-${item.id}`} role="tabpanel" aria-label={item.label} hidden={tab !== item.id} inert={tab !== item.id ? "" : undefined} className="workspace-panel">
@@ -185,7 +188,7 @@ export default function App() {
         </main>
         <footer className="workspace-footer"><span className="status-dot" /><span>{isPreview() ? "演示数据 · 不影响真实词库" : "数据保存在此浏览器"}</span><button onClick={() => openPdfReaderBlank().catch(error => showToast(error.message, { tone: "error" }))}>打开阅读器<Icon name="external" size={10} /></button></footer>
         <Toasts items={toasts} onDismiss={dismissToast} />
-        <Modal open={commandOpen} title="快速前往" subtitle="搜索你的词库与文献库" onClose={() => setCommandOpen(false)}>
+        <Modal open={commandOpen} anchor={commandAnchor} title="快速前往" subtitle="搜索你的词库与文献库" onClose={() => setCommandOpen(false)}>
           <input ref={commandInput} className="field command-input" role="combobox" aria-label="搜索词条和文献" aria-expanded="true" aria-controls="command-results" aria-activedescendant={commandItems[commandIndex] ? `command-${commandIndex}` : undefined} value={commandQuery} placeholder="输入单词、标题或作者…" onChange={event => setCommandQuery(event.target.value)} onKeyDown={event => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setCommandIndex(index => Math.max(0, Math.min(commandItems.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))); } if (event.key === "Enter") { event.preventDefault(); executeCommand(commandItems[commandIndex]); } }} />
           <div className="command-results" role="listbox" id="command-results" aria-label="搜索结果">{commandItems.map((item, index) => <button key={item.key} id={`command-${index}`} role="option" aria-selected={commandIndex === index} onMouseMove={() => setCommandIndex(index)} onClick={() => executeCommand(item)} className="command-result"><Icon name={item.icon} size={16} /><span><strong>{item.label}</strong><small>{item.meta}</small></span><Icon name="chevron" size={12} /></button>)}{!commandItems.length ? <p className="py-6 text-center text-ui-sm text-muted-foreground">没有找到匹配结果</p> : null}</div>
           <p className="mt-3 text-[10px] text-muted-foreground">↑ ↓ 选择 · Enter 打开 · Esc 关闭</p>

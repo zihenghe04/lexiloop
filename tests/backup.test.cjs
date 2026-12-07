@@ -24,7 +24,7 @@ test('round trips PDF bytes and rolls back interrupted storage restore', { skip:
   class Reader {
     async readAsDataURL(blob) { this.result = 'data:application/pdf;base64,' + Buffer.from(await blob.arrayBuffer()).toString('base64'); this.onload(); }
   }
-  const context = vm.createContext({ indexedDB: new IDBFactory(), Blob, FileReader: Reader, atob,
+  const context = vm.createContext({ indexedDB: new IDBFactory(), Blob, FileReader: Reader, atob, crypto: require('node:crypto').webcrypto,
     chrome: { storage: { local } }, Uint8Array, console });
   vm.runInContext(source, context);
   const backup = context.LexiLoopBackup;
@@ -44,4 +44,51 @@ test('round trips PDF bytes and rolls back interrupted storage restore', { skip:
   await assert.rejects(backup.importData(file), /injected failure/);
   assert.equal(state.lexiloopWords[0].id, 'original');
   assert.equal(state.lexiloopRestorePending, undefined);
+
+  await backup.importData(file);
+  const light = await backup.exportData({ light: true });
+  const lightweight = JSON.parse(await light.text());
+  assert.equal(lightweight.scope, 'light');
+  assert.equal(lightweight.files, undefined);
+  assert.equal(lightweight.indexes, undefined);
+  state.lexiloopWords = [{ id: 'changed' }];
+  await backup.importData(light);
+  assert.deepEqual(state.lexiloopWords, incoming.local.lexiloopWords);
+  assert.deepEqual(JSON.parse(await (await backup.exportData()).text()).files, incoming.files);
+  await backup.recover();
+  assert.equal(state.lexiloopWords[0].id, 'changed');
+
+  const parts = new Map();
+  const folder = { async getFileHandle(name) {
+    return { async createWritable() {
+      return { async write(data) { parts.set(name, new Blob([data])); }, async close() {}, async abort() {} };
+    } };
+  } };
+  await backup.exportFolder({ async getDirectoryHandle() { return folder; } });
+  assert.equal(await parts.get('files-1.pdf').text(), '%PDF-1.7\nExample');
+  const absent = new Map(parts);
+  absent.delete('files-1.pdf');
+  state.lexiloopWords = [{ id: 'before-folder' }];
+  await assert.rejects(backup.importFolder(absent), /files-1.pdf/);
+  assert.equal(state.lexiloopWords[0].id, 'before-folder');
+  await backup.importFolder(parts);
+  assert.equal(state.lexiloopWords[0].id, 'changed');
+  const restored = JSON.parse(await (await backup.exportData()).text());
+  assert.deepEqual(restored.files, incoming.files);
+  assert.deepEqual(restored.indexes, incoming.indexes);
+
+  const oversized = new Blob(['%PDF-large\n', ...Array(101).fill(new Blob([new Uint8Array(1024 * 1024)])), '\n%%EOF']);
+  const largeManifest = JSON.parse(await parts.get('lexiloop-backup.json').text());
+  largeManifest.files[0].size = oversized.size;
+  await backup.importFolder(new Map([
+    ...parts,
+    ['lexiloop-backup.json', new Blob([JSON.stringify(largeManifest)])],
+    ['files-1.pdf', oversized]
+  ]));
+  await assert.rejects(backup.exportData(), /单文件备份上限/);
+  await backup.exportFolder({ async getDirectoryHandle() { return folder; } });
+  const largeRoundTrip = parts.get('files-1.pdf');
+  assert.equal(largeRoundTrip.size, oversized.size);
+  assert.equal(await largeRoundTrip.slice(0, 11).text(), '%PDF-large\n');
+  assert.equal(await largeRoundTrip.slice(-6).text(), '\n%%EOF');
 });

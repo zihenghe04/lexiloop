@@ -25,7 +25,7 @@ const PATHS = {
   send: "M12 19.5V5M6.5 10.5 12 5l5.5 5.5"
 };
 
-export default function Icon({ name, size = 16, className = "", strokeWidth = 2, filled = false }) {
+export default function Icon({ name, size = 16, className = "", strokeWidth = 1.65, filled = false }) {
   const d = PATHS[name] || PATHS.more;
   return (
     <svg

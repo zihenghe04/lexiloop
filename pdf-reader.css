@@ -226,6 +226,11 @@ body.ai-panel-resizing .document-shell, body.ai-panel-resizing .pdf-ai-panel { t
 .pdf-ai-message.is-error .pdf-ai-message-content { border-color: #e7c9c4; background: #fff5f3; color: #8f433a; }
 .pdf-ai-message small { color: var(--subtle); font-size: 8px; }
 .pdf-ai-message img { display: block; width: min(240px, 100%); max-height: 180px; object-fit: contain; border: 1px solid var(--line); border-radius: 5px; background: #fff; }
+.pdf-ai-answer-images { display: grid; gap: 8px; min-width: 0; }
+.pdf-ai-answer-image { display: grid; justify-items: start; gap: 5px; max-width: 100%; }
+.pdf-ai-answer-image img { width: auto; max-width: 100%; max-height: min(45vh, 400px); border-radius: 8px; }
+.pdf-ai-answer-image a { color: var(--accent-strong); font-weight: 650; text-underline-offset: 2px; }
+.pdf-ai-answer-image button { max-width: 100%; overflow-wrap: anywhere; }
 .pdf-ai-attachment { justify-self: start; padding: 4px 7px; border: 1px solid #bad1cb; border-radius: 5px; background: #f1f8f6; color: var(--accent-strong); font-size: 8px; }
 .pdf-ai-message-content.is-rich-text { min-width: 0; white-space: normal; }
 .pdf-ai-message-content.is-rich-text > :first-child { margin-top: 0; }
@@ -259,11 +264,22 @@ body.ai-panel-resizing .document-shell, body.ai-panel-resizing .pdf-ai-panel { t
 .pdf-ai-loading i:nth-child(3) { animation-delay: 240ms; }
 .pdf-ai-form { display: grid; padding: 10px; border-top: 1px solid var(--line); background: var(--surface-soft); }
 .pdf-ai-form > label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-.pdf-ai-form > div { display: grid; grid-template-columns: minmax(0, 1fr) 32px; align-items: end; gap: 6px; padding: 6px; border: 1px solid var(--line-strong); border-radius: 7px; background: #fff; }
+.pdf-ai-form > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 6px; border: 1px solid var(--line-strong); border-radius: 7px; background: #fff; }
 .pdf-ai-form:focus-within > div { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(23, 107, 93, .1); }
 .pdf-ai-form textarea { width: 100%; min-height: 38px; max-height: 120px; padding: 3px 4px; resize: vertical; border: 0; outline: 0; color: var(--ink); font-size: 10px; line-height: 1.5; }
 .pdf-ai-form button { display: grid; width: 32px; height: 32px; place-items: center; border: 0; border-radius: 6px; background: var(--accent); color: #fff; }
 .pdf-ai-form button:disabled { cursor: default; opacity: .45; }
+.pdf-ai-composer-tools { display: flex; align-items: center; gap: 4px; }
+.pdf-ai-composer-tools #sendAiQuestionButton { margin-left: auto; flex: 0 0 32px; }
+.pdf-ai-form .pdf-ai-composer-tool { display: inline-flex; justify-content: center; align-items: center; gap: 4px; background: transparent; color: var(--muted); transition: background 140ms ease, color 140ms ease; }
+.pdf-ai-form .pdf-ai-composer-tool:hover:not(:disabled), .pdf-ai-form .pdf-ai-composer-tool[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
+.pdf-ai-form .pdf-ai-generate-image { width: auto; padding: 0 7px; font-size: 10px; font-weight: 650; }
+.pdf-ai-draft-image { display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; padding: 3px 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 10px; }
+.pdf-ai-draft-image[hidden] { display: none; }
+.pdf-ai-draft-image img { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+.pdf-ai-draft-image span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pdf-ai-draft-image .pdf-ai-composer-tool { flex: 0 0 24px; height: 24px; font-size: 16px; }
+@media (prefers-reduced-motion: reduce) { .pdf-ai-form .pdf-ai-composer-tool { transition: none; } }
 .pdf-ai-header button:disabled { cursor: default; opacity: .35; }
 .pdf-ai-form button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ai-panel-backdrop { display: none; }
@@ -746,6 +762,12 @@ html[data-reader-theme="dark"] .brand-mark { box-shadow: inset 0 0 0 1px rgba(25
 .find-bar .icon-button:disabled { opacity: .35; cursor: default; }
 ::highlight(lexiloop-find) { background-color: rgba(255, 200, 0, .36); color: transparent; }
 ::highlight(lexiloop-find-current) { background-color: rgba(255, 128, 0, .6); color: transparent; }
+::highlight(lexiloop-ai-citation) { background-color: rgba(244, 187, 65, .55); color: transparent; }
+.pdf-ai-message-content .pdf-ai-citation {
+  display: inline; padding: 0 .25em; border: 1px solid var(--line); border-radius: .35em;
+  color: var(--accent-strong); background: var(--accent-soft); font: inherit; cursor: pointer;
+}
+.pdf-ai-citation:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @keyframes find-bar-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 @media (max-width: 760px) { .find-bar { right: 8px; left: 8px; } .find-bar input { flex: 1; width: auto; } }
 @media print { .find-bar { display: none !important; } }
